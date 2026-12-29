@@ -1,7 +1,6 @@
 import Std.Sync.Channel
 import Std.Sync.Mutex
-import Std.Async.Select
-import Std.Async.Timer
+import Std.Internal.UV.Timer
 import Process.Types
 import Process.FS
 import Process.Env
@@ -74,9 +73,9 @@ def CloseResult.succeeded (r : CloseResult) : Bool :=
 private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
   (min timeoutMs (UInt64.size - 1)).toUInt64
 
-/-- Wait for {name}`t` to finish within {name}`timeoutMs` ({name}`Option.none` waits indefinitely; {lean}`some 0` performs a non-blocking poll).
-    Never throws {name}`IO.Error` and always stops the libuv timer on completion. -/
-private def waitTaskWithTimeout (t : Task α) (timeoutMs : Option Nat) : BaseIO (Option α) := do
+-- Wait for `t` to finish within `timeoutMs` using a one-shot libuv timer (used for short timeouts
+-- and shutdown paths where we do not want to disturb or rely on the long-lived cached timer).
+private def waitTaskOneShot (t : Task α) (timeoutMs : Option Nat) : BaseIO (Option α) := do
   match timeoutMs with
   | none => return some (← IO.wait t)
   | some 0 =>
@@ -103,6 +102,24 @@ private def waitTaskWithTimeout (t : Task α) (timeoutMs : Option Nat) : BaseIO 
     | none =>
       if ← IO.hasFinished t then return some t.get
       return none
+
+-- Pre-mapped sentinel tasks attached ONCE per cached timer so repeated `IO.waitAny` calls never
+-- allocate `Task.map` closures or grow `m_dependent_tasks` on long-lived workers.
+private structure CachedTimer where
+  timer            : Std.Internal.UV.Timer
+  promise          : IO.Promise (Except IO.Error Unit)
+  timeoutWriteTask : Task (Option Bool)
+  timeoutReadTask  : Task (Option ReadLine)
+  fireAtNs         : Nat
+
+private inductive WritePayload where
+  | bytes (data : ByteArray)
+  | line  (text : String)
+
+private structure InQueueState where
+  queue  : Array (WritePayload × IO.Promise Bool) := #[]
+  head   : Nat := 0
+  closed : Bool := false
 
 private def decodeChildWaitStatus (code : UInt32) : ExitStatus :=
   if code > 128 && code < 256 then .signaled (UInt8.ofNat (code.toNat - 128))
@@ -164,13 +181,142 @@ structure Handle where private mk ::
   private closedRef      : IO.Ref Bool
   private writeBrokenRef : IO.Ref Bool
   private closePromiseMu : Std.Mutex (Option (IO.Promise CloseResult))
-  private inCh           : Std.CloseableChannel (ByteArray × IO.Promise Bool)
+  private inMu           : Std.Mutex InQueueState
+  private inCv           : Std.Condvar
   private outCh          : Std.CloseableChannel ReadLine
+  private pendingRecvMu  : Std.Mutex (Option (Task (Option ReadLine)))
+  private timerMu        : Std.Mutex (Option CachedTimer)
   private errTailMu      : Std.Mutex (ByteArray × ByteArray)
   private maxStderrBytes : Nat
   private inTask         : Task (Except IO.Error Unit)
   private outTask        : Task (Except IO.Error Unit)
   private errTask        : Task (Except IO.Error ByteArray)
+
+private def closeInQueue (inMu : Std.Mutex InQueueState) (inCv : Std.Condvar) : BaseIO Unit := do
+  let pending ← inMu.atomically do
+    let st ← get
+    let rem := st.queue.extract st.head st.queue.size
+    set ({ queue := #[], head := 0, closed := true } : InQueueState)
+    return rem
+  inCv.notifyAll
+  for (_, done) in pending do
+    done.resolve false
+
+private def Handle.stopCachedTimer (w : Handle) : BaseIO Unit := do
+  let old? ← w.timerMu.atomically do
+    let cur ← get
+    set (none : Option CachedTimer)
+    return cur
+  if let some ct := old? then
+    discard <| ct.timer.stop.toBaseIO
+
+-- Obtain a cached timer firing at or before `deadlineNs`, creating/replacing it only when absent,
+-- already fired, or firing after `deadlineNs`.
+private def Handle.getCachedTimer (w : Handle) (deadlineNs remMs : Nat) : BaseIO (Option CachedTimer) := do
+  let reused? ← w.timerMu.atomically do
+    match ← get with
+    | some ct =>
+      if !(← IO.hasFinished ct.promise.result?) && ct.fireAtNs <= deadlineNs then
+        return some ct
+      else
+        return none
+    | none => return none
+  if reused?.isSome then
+    return reused?
+  let tm ← match ← (Std.Internal.UV.Timer.mk (clampTimeoutMs remMs) false).toBaseIO with
+    | .ok tm   => pure tm
+    | .error _ => return none
+  match ← tm.nextResult.toBaseIO with
+  | .error _ =>
+    discard <| tm.stop.toBaseIO
+    return none
+  | .ok p =>
+    let nowArm ← IO.monoNanosNow
+    let ct : CachedTimer := {
+      timer            := tm
+      promise          := p
+      timeoutWriteTask := p.result?.map (sync := true) (fun _ => none)
+      timeoutReadTask  := p.result?.map (sync := true) (fun _ => some .timedOut)
+      fireAtNs         := nowArm + remMs * 1000000
+    }
+    let (stopped, old?) ← w.timerMu.atomically do
+      let prev ← get
+      if ← w.closedRef.get then
+        return (true, some ct)
+      set (some ct)
+      return (false, prev)
+    if let some old := old? then
+      discard <| old.timer.stop.toBaseIO
+    if stopped then return none
+    return some ct
+
+-- Tail-recursive deadline wait for write completion (`Task (Option Bool)`), zero `Task.map` per call.
+private partial def Handle.waitWriteLoop (w : Handle) (t : Task (Option Bool))
+    (deadlineNs remMs : Nat) : BaseIO (Option (Option Bool)) := do
+  if ← IO.hasFinished t then
+    return some t.get
+  if remMs < 250 then
+    return ← waitTaskOneShot t (some remMs)
+  match ← w.getCachedTimer deadlineNs remMs with
+  | none =>
+    if ← IO.hasFinished t then return some t.get else return none
+  | some ct =>
+    match ← IO.waitAny [t, ct.timeoutWriteTask] with
+    | some ok => return some (some ok)
+    | none =>
+      if ← IO.hasFinished t then
+        return some t.get
+      let now ← IO.monoNanosNow
+      if now >= deadlineNs then
+        return none
+      let nextRem := max 1 ((deadlineNs - now + 999999) / 1000000)
+      w.waitWriteLoop t deadlineNs nextRem
+
+private def Handle.waitWrite (w : Handle) (t : Task (Option Bool)) (timeoutMs : Option Nat) :
+    BaseIO (Option (Option Bool)) := do
+  match timeoutMs with
+  | none => return some (← IO.wait t)
+  | some 0 =>
+    if ← IO.hasFinished t then return some t.get else return none
+  | some ms =>
+    if ← IO.hasFinished t then return some t.get
+    if ms < 250 then return ← waitTaskOneShot t (some ms)
+    let now ← IO.monoNanosNow
+    w.waitWriteLoop t (now + ms * 1000000) ms
+
+-- Tail-recursive deadline wait for line receipt (`Task (Option ReadLine)`), zero `Task.map` per call.
+private partial def Handle.waitReadLoop (w : Handle) (t : Task (Option ReadLine))
+    (deadlineNs remMs : Nat) : BaseIO (Option (Option ReadLine)) := do
+  if ← IO.hasFinished t then
+    return some t.get
+  if remMs < 250 then
+    return ← waitTaskOneShot t (some remMs)
+  match ← w.getCachedTimer deadlineNs remMs with
+  | none =>
+    if ← IO.hasFinished t then return some t.get else return none
+  | some ct =>
+    match ← IO.waitAny [t, ct.timeoutReadTask] with
+    | some .timedOut =>
+      if ← IO.hasFinished t then
+        return some t.get
+      let now ← IO.monoNanosNow
+      if now >= deadlineNs then
+        return none
+      let nextRem := max 1 ((deadlineNs - now + 999999) / 1000000)
+      w.waitReadLoop t deadlineNs nextRem
+    | other => return some other
+
+private def Handle.waitRead (w : Handle) (t : Task (Option ReadLine)) (timeoutMs : Option Nat) :
+    BaseIO (Option (Option ReadLine)) := do
+  match timeoutMs with
+  | none => return some (← IO.wait t)
+  | some 0 =>
+    if ← IO.hasFinished t then return some t.get else return none
+  | some ms =>
+    if ← IO.hasFinished t then return some t.get
+    if ms < 250 then return ← waitTaskOneShot t (some ms)
+    let now ← IO.monoNanosNow
+    w.waitReadLoop t (now + ms * 1000000) ms
 
 private def trimTrailingCR (bs : ByteArray) : ByteArray := Id.run do
   let mut n := bs.size
@@ -210,14 +356,78 @@ private def updateErrTail (maxBytes : Nat) (prev curr chunk : ByteArray) : ByteA
     else
       (prev, curr')
 
-private def readHandleRetry (h : IO.FS.Handle) (n : USize) : IO ByteArray := do
-  while true do
-    try
-      return ← h.read n
-    catch
-      | .interrupted .. => continue
-      | _ => return ByteArray.empty
-  return ByteArray.empty
+private partial def readHandleRetry (h : IO.FS.Handle) (n : USize) : IO ByteArray := do
+  try
+    h.read n
+  catch
+    | .interrupted .. => readHandleRetry h n
+    | _ => return ByteArray.empty
+
+private partial def drainHandleDiscard (h : IO.FS.Handle) : IO Unit := do
+  let chunk ← readHandleRetry h 4096
+  if !chunk.isEmpty then
+    drainHandleDiscard h
+
+private partial def outReadLoop (stdout : IO.FS.Handle) (closedRef : IO.Ref Bool)
+    (outCh : Std.CloseableChannel ReadLine) (maxLineBytes : Nat)
+    (buf : ByteArray) (overCap : Bool) (counter : Nat) : IO Unit := do
+  let b1 ← readHandleRetry stdout 1
+  if b1.isEmpty then
+    if !overCap && !buf.isEmpty then
+      let lineBytes := trimTrailingCR buf
+      let item := ReadLine.line (String.fromUTF8Lossy lineBytes)
+      if !(← outCh.trySend item) then
+        discard <| IO.wait (← outCh.send item)
+    try outCh.close catch _ => pure ()
+    return
+  let byte := b1.get! 0
+  if byte == 0x0a then
+    if ← closedRef.get then
+      drainHandleDiscard stdout
+      return
+    if overCap then
+      outReadLoop stdout closedRef outCh maxLineBytes buf false 0
+    else
+      let lineBytes := trimTrailingCR buf
+      let item := ReadLine.line (String.fromUTF8Lossy lineBytes)
+      let sent ←
+        if ← outCh.trySend item then pure true
+        else match ← IO.wait (← outCh.send item) with
+          | .ok ()   => pure true
+          | .error _ => pure false
+      if !sent then
+        drainHandleDiscard stdout
+        return
+      outReadLoop stdout closedRef outCh maxLineBytes (ByteArray.emptyWithCapacity (min 512 maxLineBytes)) false 0
+  else if overCap then
+    let counter' := counter + 1
+    if counter' >= 4096 then
+      if ← closedRef.get then
+        drainHandleDiscard stdout
+        return
+      outReadLoop stdout closedRef outCh maxLineBytes buf true 0
+    else
+      outReadLoop stdout closedRef outCh maxLineBytes buf true counter'
+  else if buf.size >= maxLineBytes then
+    let sent ←
+      if ← outCh.trySend .lineTooLong then pure true
+      else match ← IO.wait (← outCh.send .lineTooLong) with
+        | .ok ()   => pure true
+        | .error _ => pure false
+    if !sent then
+      drainHandleDiscard stdout
+      return
+    outReadLoop stdout closedRef outCh maxLineBytes ByteArray.empty true 0
+  else
+    let buf' := buf.push byte
+    let counter' := counter + 1
+    if counter' >= 4096 then
+      if ← closedRef.get then
+        drainHandleDiscard stdout
+        return
+      outReadLoop stdout closedRef outCh maxLineBytes buf' false 0
+    else
+      outReadLoop stdout closedRef outCh maxLineBytes buf' false counter'
 
 /-- Spawn a persistent session-isolated worker process with line-framed stdout and bounded tail stderr. -/
 def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handle) := do
@@ -275,8 +485,11 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   let closedRef ← IO.mkRef false
   let writeBrokenRef ← IO.mkRef false
   let closePromiseMu ← Std.Mutex.new (none : Option (IO.Promise CloseResult))
-  let inCh ← Std.CloseableChannel.new none
+  let inMu ← Std.Mutex.new ({} : InQueueState)
+  let inCv ← Std.Condvar.new
   let outCh ← Std.CloseableChannel.new (some 16)
+  let pendingRecvMu ← Std.Mutex.new (none : Option (Task (Option ReadLine)))
+  let timerMu ← Std.Mutex.new (none : Option CachedTimer)
   let errTailMu ← Std.Mutex.new (ByteArray.empty, ByteArray.empty)
   let maxLineBytes := opts.maxLineBytes
   let maxStderrBytes := opts.maxStderrBytes
@@ -284,7 +497,24 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   let inTask ← IO.asTask (prio := .dedicated) do
     let h := stdinHandle
     while true do
-      match ← IO.wait (← inCh.recv) with
+      let next? ← inMu.atomically do
+        inCv.waitUntil inMu.mutex do
+          let st ← get
+          return st.head < st.queue.size || st.closed
+        let st ← get
+        if hIdx : st.head < st.queue.size then
+          let item := st.queue[st.head]
+          let nextHead := st.head + 1
+          if nextHead >= st.queue.size then
+            set ({ st with queue := #[], head := 0 } : InQueueState)
+          else if nextHead >= 16 then
+            set ({ st with queue := st.queue.extract nextHead st.queue.size, head := 0 } : InQueueState)
+          else
+            set ({ st with head := nextHead } : InQueueState)
+          return some item
+        else
+          return none
+      match next? with
       | none => break
       | some (payload, done) =>
         let ok ←
@@ -292,87 +522,34 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
             pure false
           else
             try
-              if !payload.isEmpty then
-                h.write payload
+              match payload with
+              | .bytes bs =>
+                if !bs.isEmpty then
+                  h.write bs
+                  h.flush
+              | .line s =>
+                if !s.isEmpty then
+                  h.putStr s
+                h.putStr "\n"
                 h.flush
               pure true
             catch _ =>
               pure false
         done.resolve ok
         if !ok then
-          try inCh.close catch _ => pure ()
-          while true do
-            match ← inCh.tryRecv with
-            | some (_, pendingDone) => pendingDone.resolve false
-            | none => break
+          closeInQueue inMu inCv
           break
 
   let outTask ← IO.asTask (prio := .dedicated) do
-    let sendItem (item : ReadLine) : IO Bool := do
-      match ← IO.wait (← outCh.send item) with
-      | .ok ()   => return true
-      | .error _ => return false
-    let drainDiscard : IO Unit := do
-      while true do
-        let chunk ← readHandleRetry child.stdout 4096
-        if chunk.isEmpty then break
     -- Read via `read 1` (buffered inside libc `FILE*`) so interactive line replies return
     -- immediately at `\n` without blocking for 4 KiB while handling raw NUL / non-UTF-8 bytes
     -- and strictly capping per-line memory at `maxLineBytes`.
-    let mut buf := ByteArray.emptyWithCapacity (min 512 maxLineBytes)
-    let mut overCap := false
-    let mut counter : Nat := 0
-    while true do
-      let b1 ← readHandleRetry child.stdout 1
-      if b1.isEmpty then
-        if !overCap && !buf.isEmpty then
-          let lineBytes := trimTrailingCR buf
-          discard <| sendItem (.line (String.fromUTF8Lossy lineBytes))
-        try outCh.close catch _ => pure ()
-        break
-      let byte := b1.get! 0
-      if byte == 0x0a then
-        if ← closedRef.get then
-          drainDiscard
-          break
-        if overCap then
-          overCap := false
-          counter := 0
-        else
-          let lineBytes := trimTrailingCR buf
-          buf := ByteArray.emptyWithCapacity (min 512 maxLineBytes)
-          counter := 0
-          if !(← sendItem (.line (String.fromUTF8Lossy lineBytes))) then
-            drainDiscard
-            break
-      else if overCap then
-        counter := counter + 1
-        if counter >= 4096 then
-          counter := 0
-          if ← closedRef.get then
-            drainDiscard
-            break
-      else if buf.size >= maxLineBytes then
-        overCap := true
-        counter := 0
-        buf := ByteArray.empty
-        if !(← sendItem .lineTooLong) then
-          drainDiscard
-          break
-      else
-        buf := buf.push byte
-        counter := counter + 1
-        if counter >= 4096 then
-          counter := 0
-          if ← closedRef.get then
-            drainDiscard
-            break
+    outReadLoop child.stdout closedRef outCh maxLineBytes
+      (ByteArray.emptyWithCapacity (min 512 maxLineBytes)) false 0
 
   let errTask ← IO.asTask (prio := .dedicated) do
     if maxStderrBytes == 0 then
-      while true do
-        let chunk ← readHandleRetry child.stderr 4096
-        if chunk.isEmpty then break
+      drainHandleDiscard child.stderr
       return ByteArray.empty
     -- Read via `read 1` (buffered inside libc `FILE*`) so small (< 4 KiB) stderr tracebacks
     -- are delivered immediately instead of blocking inside `fread(..., 4096)` if an orphaned
@@ -404,8 +581,8 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
       return combineErrTail maxStderrBytes prev curr
 
   return .ok {
-    child, closedRef, writeBrokenRef, closePromiseMu, inCh, outCh, errTailMu,
-    maxStderrBytes, inTask, outTask, errTask
+    child, closedRef, writeBrokenRef, closePromiseMu, inMu, inCv, outCh, pendingRecvMu,
+    timerMu, errTailMu, maxStderrBytes, inTask, outTask, errTask
   }
 
 /-- Live child PID ({lit}`0` once closed). -/
@@ -419,58 +596,77 @@ def Handle.usage (w : Handle) : IO ResourceUsage := do
   if p == 0 then return {}
   Process.pidUsage p
 
+private def Handle.writePayload (w : Handle) (payload : WritePayload) (timeoutMs : Option Nat) : IO Bool := do
+  if (← w.closedRef.get) || (← w.writeBrokenRef.get) then return false
+  if timeoutMs == some 0 then return false
+  let done ← IO.Promise.new
+  let queued ← w.inMu.atomically do
+    let st ← get
+    if st.closed then return false
+    set ({ st with queue := st.queue.push (payload, done) } : InQueueState)
+    return true
+  if !queued then return false
+  w.inCv.notifyOne
+  match ← w.waitWrite done.result? timeoutMs with
+  | some (some ok) => return ok
+  | some none      => return false
+  | none =>
+    -- `inTask` is blocked on a full stdin pipe and cannot drop `stdinHandle` to signal EOF.
+    w.writeBrokenRef.set true
+    return false
+
 /-- Write raw {name}`data` to the worker's stdin and flush, returning {lean}`false` on EOF/EPIPE/timeout/closed.
     Note: an empty {name}`ByteArray` is a no-op returning whether the worker write channel is still open
     and healthy. Passing {lean}`some 0` for {name}`timeoutMs` fails immediately ({lean}`false`) without enqueueing or
     poisoning the worker. A positive timeout that expires marks stdin broken so subsequent writes
     fail fast and {lit}`close` escalates immediately to {lit}`SIGKILL`. -/
 def Handle.writeBytes (w : Handle) (data : ByteArray) (timeoutMs : Option Nat := some 30000) : IO Bool := do
-  if (← w.closedRef.get) || (← w.writeBrokenRef.get) || (← w.inCh.isClosed) then return false
+  let inClosed ← w.inMu.atomically do return (← get).closed
+  if (← w.closedRef.get) || (← w.writeBrokenRef.get) || inClosed then return false
   if data.isEmpty then return true
-  if timeoutMs == some 0 then return false
-  let done ← IO.Promise.new
-  match ← IO.wait (← w.inCh.send (data, done)) with
-  | .error _ => return false
-  | .ok () =>
-    match ← waitTaskWithTimeout done.result? timeoutMs with
-    | some (some ok) => return ok
-    | some none      => return false
-    | none =>
-      -- `inTask` is blocked on a full stdin pipe and cannot drop `stdinHandle` to signal EOF.
-      w.writeBrokenRef.set true
-      return false
+  w.writePayload (.bytes data) timeoutMs
 
 /-- Write {name}`line` followed by {lit}`\n` to the worker's stdin and flush. -/
 def Handle.writeLine (w : Handle) (line : String) (timeoutMs : Option Nat := some 30000) : IO Bool :=
-  w.writeBytes (line.push '\n').toUTF8 timeoutMs
+  w.writePayload (.line line) timeoutMs
 
 /-- Read one newline-delimited line from the worker's stdout ({name}`Option.none` waits indefinitely; {lean}`some 0` polls without blocking). -/
 def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO ReadLine := do
   if ← w.closedRef.get then
     return .eof
-  if let some r ← w.outCh.tryRecv then
-    return r
-  if ← w.outCh.isClosed then
-    if let some r ← w.outCh.tryRecv then return r
-    return .eof
-  match timeoutMs with
+  let pending? ← w.pendingRecvMu.atomically do
+    let cur ← get
+    set (none : Option (Task (Option ReadLine)))
+    return cur
+  match pending? with
+  | some t =>
+    match ← w.waitRead t timeoutMs with
+    | some (some r) => return r
+    | some none     => return .eof
+    | none =>
+      if !(← w.closedRef.get) then
+        w.pendingRecvMu.atomically do set (some t)
+      return .timedOut
   | none =>
-    return (← IO.wait (← w.outCh.recv)).getD .eof
-  | some 0 =>
-    if let some r ← w.outCh.tryRecv then return r
-    if ← w.outCh.isClosed then return .eof
-    return .timedOut
-  | some ms =>
-    let clampedMs := min ms ((1 <<< 50) - 1)
-    let sel : Std.Async.Async ReadLine := do
-      let timerSel ← Std.Async.Selector.sleep (Std.Time.Millisecond.Offset.ofNat clampedMs)
-      Std.Async.Selectable.one #[
-        .case w.outCh.recvSelector fun
-          | some r => pure r
-          | none   => pure .eof,
-        .case timerSel fun _ => pure .timedOut
-      ]
-    try sel.wait catch _ => return .eof
+    if let some r ← w.outCh.tryRecv then
+      return r
+    if ← w.outCh.isClosed then
+      if let some r ← w.outCh.tryRecv then return r
+      return .eof
+    match timeoutMs with
+    | some 0 =>
+      if let some r ← w.outCh.tryRecv then return r
+      if ← w.outCh.isClosed then return .eof
+      return .timedOut
+    | _ =>
+      let t ← w.outCh.recv
+      match ← w.waitRead t timeoutMs with
+      | some (some r) => return r
+      | some none     => return .eof
+      | none =>
+        if !(← w.closedRef.get) then
+          w.pendingRecvMu.atomically do set (some t)
+        return .timedOut
 
 /-- Idempotent, single-flight worker shutdown and reap.
     Closes stdin (signaling EOF), optionally sends {lit}`SIGTERM` to the session when {name}`sendTerm` is {lean}`true`,
@@ -490,8 +686,10 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
       return (← IO.wait existing.result?).getD { status := .unknown, rawExitCode := 0, stderrBytes := ByteArray.empty }
     | .inl p        => pure p
   w.closedRef.set true
-  try w.inCh.close catch _ => pure ()
+  closeInQueue w.inMu w.inCv
   try w.outCh.close catch _ => pure ()
+  w.pendingRecvMu.atomically do set (none : Option (Task (Option ReadLine)))
+  w.stopCachedTimer
   let effectiveGraceMs := if ← w.writeBrokenRef.get then 0 else graceMs
   let mut killed := false
   let codeRes ←
@@ -503,7 +701,7 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
       if sendTerm then
         try w.child.kill (force := false) catch _ => pure ()
       let waitTask ← IO.asTask (prio := .dedicated) w.child.wait
-      match ← waitTaskWithTimeout waitTask (some effectiveGraceMs) with
+      match ← waitTaskOneShot waitTask (some effectiveGraceMs) with
       | some res => pure res
       | none =>
         try w.child.kill (force := true) catch _ => pure ()
@@ -514,19 +712,19 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
     | .error _ => (.unknown, 0)
   if !killed then
     if !(← IO.hasFinished w.errTask) || !(← IO.hasFinished w.outTask) then
-      discard <| waitTaskWithTimeout w.errTask (some 50)
+      discard <| waitTaskOneShot w.errTask (some 50)
       if !(← IO.hasFinished w.outTask) then
-        discard <| waitTaskWithTimeout w.outTask (some 50)
+        discard <| waitTaskOneShot w.outTask (some 50)
       if !(← IO.hasFinished w.errTask) || !(← IO.hasFinished w.outTask) then
         try w.child.kill (force := true) catch _ => pure ()
-  let errBytes ← match ← waitTaskWithTimeout w.errTask (some 200) with
+  let errBytes ← match ← waitTaskOneShot w.errTask (some 200) with
     | some (.ok bs) => pure bs
     | _ =>
       w.errTailMu.atomically do
         let (prev, curr) ← get
         return combineErrTail w.maxStderrBytes prev curr
-  discard <| waitTaskWithTimeout w.outTask (some 200)
-  discard <| waitTaskWithTimeout w.inTask (some 200)
+  discard <| waitTaskOneShot w.outTask (some 200)
+  discard <| waitTaskOneShot w.inTask (some 200)
   let res : CloseResult := { status, rawExitCode, stderrBytes := errBytes }
   closePromise.resolve res
   return res

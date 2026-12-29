@@ -38,7 +38,8 @@ private def testArgv : IO Unit := do
     Argv.split "echo \\" == #["echo", "\\"] &&
     Argv.split "foo\\" == #["foo\\"] &&
     Argv.split "echo \"a\\" == #["echo", "a\\"] &&
-    Argv.split "foo\\ bar baz" == #["foo bar", "baz"]
+    Argv.split "foo\\ bar baz" == #["foo bar", "baz"] &&
+    Argv.split "\\é \"\\é\" a\"\\\"b\"" == #["é", "\\é", "a\"b"]
   )
   check "Argv.splitStrict rejects unterminated quotes and trailing backslash" (
     (Argv.splitStrict "echo 'unterminated").toOption.isNone &&
@@ -624,10 +625,17 @@ private def testWorker : IO Unit := do
     let wZeroTo ← w.writeLine "not_sent" (some 0) -- must return false WITHOUT poisoning healthy worker
     let wRealOk ← w.writeLine "still_healthy" (some 5000)
     let rReal ← w.readLine (some 5000)
+    let wNulOk ← w.writeLine "pre\x00post" (some 5000)
+    let rNul ← w.readLine (some 5000)
+    let rShortTo ← w.readLine (some 40) -- short timeout must not disrupt subsequent cached-timer reads
+    let wAfterShort ← w.writeLine "after_short" (some 1000)
+    let rAfterShort ← w.readLine (some 1000)
     let cr ← w.close 2000
     let wAfterClose ← w.writeBytes ByteArray.empty (some 5000)
     let rAfterClose ← w.readLine (some 5000)
     return (wEmptyOk && !wZeroTo && wRealOk && rReal == .line "still_healthy" &&
+            wNulOk && rNul == .line "pre\x00post" && rShortTo == .timedOut &&
+            wAfterShort && rAfterShort == .line "after_short" &&
             cr.succeeded && !wAfterClose && rAfterClose == .eof)
   )
   let abortOk ← match ← Worker.spawn #["/bin/sleep", "10"] {} with
