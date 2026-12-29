@@ -1,0 +1,915 @@
+import Process
+
+open Process
+
+private def check (label : String) (cond : Bool) : IO Unit := do
+  if !cond then
+    throw <| IO.userError s!"FAILED: {label}"
+  IO.println s!"[PASS] {label}"
+
+private def lstatMode? (path : System.FilePath) : IO (Option UInt32) := do
+  let s := path.toString
+  if s.isEmpty || s.contains '\x00' then return none
+  let (cmd, args) :=
+    if System.Platform.isOSX then ("/usr/bin/stat", #["-f", "%Lp", "--", s])
+    else ("stat", #["-c", "%a", "--", s])
+  let r ← Process.exec cmd args { timeoutMs := some 5000 }
+  if !r.succeeded then return none
+  let txt := r.stdoutTrimmed
+  if txt.isEmpty then return none
+  let mut acc : UInt32 := 0
+  for c in txt.toList do
+    if c < '0' || c > '7' then return none
+    acc := acc * 8 + UInt32.ofNat (c.toNat - '0'.toNat)
+  return some (acc &&& 0o7777)
+
+private def testArgv : IO Unit := do
+  check "Argv.split handles quotes, escapes, CRLF whitespace, line continuation, and empty quoted tokens" (
+    Argv.split "./bin --lit '{input}' --ok" == #["./bin", "--lit", "{input}", "--ok"] &&
+    Argv.split "a '' \"\" b\r\nc\td" == #["a", "", "", "b", "c", "d"] &&
+    Argv.split "echo \"a\\\"b\\\\c\\$d\\`e\" \"keep\\nbackslash\"" ==
+      #["echo", "a\"b\\c$d`e", "keep\\nbackslash"] &&
+    Argv.split "echo \"line\\\ncont\"" == #["echo", "linecont"] &&
+    Argv.split "echo foo\\\nbar" == #["echo", "foobar"] &&
+    Argv.split "\\\n" == #[] &&
+    Argv.split "" == #[] &&
+    Argv.split " \t\r\n " == #[] &&
+    Argv.split "\"\"a ''b" == #["a", "b"] &&
+    Argv.split "echo \\" == #["echo", "\\"] &&
+    Argv.split "foo\\" == #["foo\\"] &&
+    Argv.split "echo \"a\\" == #["echo", "a\\"] &&
+    Argv.split "foo\\ bar baz" == #["foo bar", "baz"]
+  )
+  check "Argv.splitStrict rejects unterminated quotes and trailing backslash" (
+    (Argv.splitStrict "echo 'unterminated").toOption.isNone &&
+    (Argv.splitStrict "echo \"unterminated").toOption.isNone &&
+    (Argv.splitStrict "echo trailing\\").toOption.isNone &&
+    (Argv.splitStrict "echo \"trailing\\").toOption.isNone &&
+    (Argv.splitStrict "echo ok").toOption == some #["echo", "ok"]
+  )
+  let samples : Array (Array String) := #[
+    #[],
+    #[""],
+    #["simple", "a/b-c_1.2@+:,=%"],
+    #["café", "λ", "日本語 'quoted'"],
+    #["hello world", "it's", "'", "\"quoted\"", "a\\nb", "multi\nline", "$HOME", "`id`", "", "a'\"\\ b"]
+  ]
+  let mut roundTripOk := true
+  for xs in samples do
+    if (Argv.splitStrict (Argv.join xs)).toOption != some xs then
+      roundTripOk := false
+  check "Argv.splitStrict (Argv.join xs) round-trips arbitrary and Unicode strings" roundTripOk
+
+private def testEnv : IO Unit := do
+  check "Env.isValidKey, isValidValue, encodeForExec, and encodeForSpawn validate and deduplicate" (
+    Env.isValidKey "PATH" && !Env.isValidKey "" && !Env.isValidKey "A=B" && !Env.isValidKey "A\x00B" &&
+    Env.isValidValue "" && Env.isValidValue "a=b" && !Env.isValidValue "a\x00b" &&
+    (Env.encodeForExec (.inherit #[("BAD=K", some "1")])).toOption.isNone &&
+    (Env.encodeForExec (.clear #[("K", "a\x00b")])).toOption.isNone &&
+    (Env.encodeForExec (.inherit #[]) (some "BAD=FD")).toOption.isNone &&
+    (Env.encodeForSpawn (.inherit #[("K", some "v1"), ("K", some "v2")])).toOption ==
+      some (true, #[("K", some "v2")]) &&
+    (Env.encodeForSpawn (.clear #[("K", "v")])).toOption ==
+      some (false, #[("K", some "v")])
+  )
+  IO.FS.withTempDir fun d => do
+    let binDir := d / "bin"
+    IO.FS.createDirAll binDir
+    let target := d / "real_tool"
+    IO.FS.writeFile target "#!/bin/sh\necho hi\n"
+    let _ ← Process.exec "/bin/chmod" #["0755", target.toString] { timeoutMs := some 5000 }
+    let symExe := binDir / "alias_tool"
+    let _ ← Process.exec "ln" #["-s", "--", target.toString, symExe.toString] { timeoutMs := some 5000 }
+    let foundPath ← Env.findInPath "alias_tool" (path? := some binDir.toString)
+    let foundTrailSlash ← Env.findInPath "alias_tool" (path? := some s!"{binDir}/")
+    let foundSkipEmpty ← Env.findInPath "alias_tool" (path? := some s!":{binDir}:")
+    let foundDirect ← Env.findInPath symExe.toString
+    let notFoundEmptyPath ← Env.findInPath "alias_tool" (path? := some "")
+    let notFoundEmpty ← Env.findInPath ""
+    let notFoundNul ← Env.findInPath "echo\x00"
+    let notFoundMissing ← Env.findInPath "no_such_proc_tool_999" (path? := some binDir.toString)
+    check "Env.findInPath handles custom/trailing-slash/empty PATH, direct paths, and preserves symlinks" (
+      foundPath == some symExe &&
+      foundTrailSlash == some symExe &&
+      foundSkipEmpty == some symExe &&
+      foundDirect == some symExe &&
+      notFoundEmptyPath.isNone &&
+      notFoundEmpty.isNone &&
+      notFoundNul.isNone &&
+      notFoundMissing.isNone
+    )
+
+private def testExecCore : IO Unit := do
+  -- Default instances fail closed (never report exit 0 success)
+  check "default ExitStatus / ExecResult / CloseResult fail closed and ToString formats cleanly" (
+    (default : ExitStatus) == .unknown &&
+    !(default : ExitStatus).succeeded &&
+    !(default : ExecResult).succeeded &&
+    !(default : Worker.CloseResult).succeeded &&
+    toString (ExitStatus.exited 0) == "exited(0)" &&
+    toString (ExitStatus.signaled 9) == "signaled(9)" &&
+    toString (ExitStatus.spawnFailed 2) == "spawnFailed(errno=2)" &&
+    (Command.ofArgv #[]).isNone &&
+    (Command.ofArgv #["echo", "hi"]).map Command.toArgv == some #["echo", "hi"]
+  )
+
+  -- Basic Command fluent builder, exec, run, output, outputBytes, status
+  let cmd := Command.new "/bin/echo" |>.arg "hello" |>.arg "world" |>.withTimeoutMs 5000
+  let r ← cmd.exec
+  let rRun ← cmd.run
+  let outStr ← cmd.output
+  let outBs ← cmd.outputBytes
+  let outTopBs ← Process.outputBytes "/bin/echo" #["top"] { timeoutMs := some 5000 }
+  let outForceCap ← (Command.new "/bin/echo" |>.arg "forced" |>.withStdout .discard |>.withTimeoutMs 5000).output
+  let outThrew ← try
+    let _ ← (Command.new "/bin/sh" |>.appendArgs #["-c", "exit 3"] |>.withTimeoutMs 5000).output
+    pure false
+  catch _ => pure true
+  let stOk ← (Command.new "true" |>.withTimeoutMs 5000).status
+  let stFail ← (Command.new "/bin/sh" |>.appendArgs #["-c", "exit 7"] |>.withTimeoutMs 5000).status
+  check "Command builder + exec/run/output/outputBytes/status succeed and output forces capture" (
+    r.succeeded && r.status == .exited 0 && r.exitCode == 0 && r.exitCode? == some 0 &&
+    r.signal?.isNone && r.spawnErrno == 0 && !r.timedOut && r.wallNs > 0 &&
+    r.stdoutTrimmed == "hello world" && r.stdout? == some "hello world\n" &&
+    rRun.isOk && outStr == "hello world\n" && outBs == "hello world\n".toUTF8 &&
+    outTopBs == "top\n".toUTF8 && outForceCap == "forced\n" && outThrew &&
+    stOk == .exited 0 && stFail == .exited 7
+  )
+
+  -- Input validation: empty argv, NUL bytes, empty cwd, invalid env carry diagnostics without duplicate errno
+  let rEmptyArgv ← Process.execArgv #[]
+  let rNulArgv ← Process.exec "/bin/echo" #["a\x00b"]
+  let rEmptyCwd ← Process.exec "/bin/echo" #["x"] { cwd := some ⟨""⟩ }
+  let rNulCwd ← Process.exec "/bin/echo" #["x"] { cwd := some ⟨"/tmp\x00"⟩ }
+  let errNoDup := match rEmptyCwd.check with
+    | .error e =>
+      let s := toString e
+      (s.splitOn "errno=").length == 2 && s.contains "cwd cannot be empty"
+    | .ok _ => false
+  check "execArgv rejects empty argv, NUL bytes, and empty cwd with descriptive diagnostics" (
+    rEmptyArgv.status == .spawnFailed 22 && rEmptyArgv.stderr.contains "non-empty" &&
+    rNulArgv.status == .spawnFailed 22 &&
+    rEmptyCwd.status == .spawnFailed 22 && rEmptyCwd.stderr.contains "cwd" &&
+    rNulCwd.status == .spawnFailed 22 && errNoDup
+  )
+
+  -- ExitStatus distinguishes exited, signaled (including SIGHUP = 1!), and spawnFailed
+  let r42 ← Process.exec "/bin/sh" #["-c", "exit 42"] { timeoutMs := some 5000 }
+  let rHup ← Process.exec "/bin/sh" #["-c", "kill -HUP $$"] { timeoutMs := some 5000 }
+  let rEnoent ← Process.exec "/nonexistent_lean_process_999" #[] { timeoutMs := some 5000 }
+  let hupDistinct := rHup.status == .signaled 1 && rHup.signal? == some 1 && rHup.spawnErrno == 0
+  let enoentOk := match rEnoent.status with
+    | .spawnFailed e => e != 0 && rEnoent.spawnErrno == e && rEnoent.signal?.isNone &&
+                        rEnoent.usage.instructions.isNone && rEnoent.usage.pCoreCycles.isNone
+    | _ => false
+  let checkedErrOk := match r42.check, rEnoent.check with
+    | .error (.nonZeroExit (.exited 42) _), .error (.spawnFailed _ _) => true
+    | _, _ => false
+  check "ExitStatus distinguishes exited(42), signaled(SIGHUP=1), and spawnFailed without -1 collision"
+    (!r42.succeeded && r42.status == .exited 42 && r42.exitCode == 42 &&
+     hupDistinct && enoentOk && checkedErrOk)
+
+  -- Binary/non-UTF-8 stdout & stderr preservation + strict vs lossy decoding + errSummary
+  let rBin ← Process.exec "/bin/sh" #["-c", "printf 'ok\\000\\377end'; printf 'err\\377tail' >&2; exit 2"]
+    { timeoutMs := some 5000 }
+  let rStdoutFail ← Process.exec "/bin/sh" #["-c", "echo build_err_on_stdout; exit 1"] { timeoutMs := some 5000 }
+  let rBothFail ← Process.exec "/bin/sh" #["-c", "echo warn_on_stderr >&2; echo FAILED_case; exit 1"] { timeoutMs := some 5000 }
+  check "raw stdoutBytes/stderrBytes, strict vs lossy UTF-8, and errSummary work" (
+    rBin.status == .exited 2 && rBin.stdoutBytes.size == 7 && rBin.stderrBytes.size == 8 &&
+    rBin.stdout?.isNone && rBin.stderr?.isNone &&
+    rBin.stdout.startsWith "ok" && rBin.stdout.endsWith "end" &&
+    rBin.stderr.startsWith "err" && rBin.stderr.endsWith "tail" &&
+    rStdoutFail.errSummary.contains "build_err_on_stdout" &&
+    rBothFail.errSummary.contains "warn_on_stderr" &&
+    rBothFail.errSummary.contains "FAILED_case"
+  )
+
+  -- Custom capture caps (including maxBytes := 0 with 0 output vs >0 output, without SIGPIPE)
+  let rCap16 ← Process.exec "/bin/sh" #["-c", "printf '0123456789abcdefghijklmnopqrstuvwxyz'"]
+    { stdout := .capture 16, timeoutMs := some 5000 }
+  let rCap0Empty ← Process.exec "true" #[]
+    { stdout := .capture 0, stderr := .capture 0, timeoutMs := some 5000 }
+  let rCap0NonEmpty ← Process.exec "/bin/echo" #["abc"]
+    { stdout := .capture 0, timeoutMs := some 5000 }
+  check "capture maxBytes enforces cap, handles maxBytes=0 cleanly, and keeps draining without SIGPIPE" (
+    rCap16.succeeded && rCap16.stdoutTruncated && rCap16.stdout == "0123456789abcdef" &&
+    rCap0Empty.succeeded && !rCap0Empty.stdoutTruncated && !rCap0Empty.stderrTruncated &&
+    rCap0NonEmpty.succeeded && rCap0NonEmpty.stdoutTruncated && rCap0NonEmpty.stdoutBytes.isEmpty
+  )
+
+  -- EnvPolicy.inherit, EnvPolicy.clear (including empty #[]), and fail-closed invalid env keys
+  let rEnv ← (Command.new "/bin/sh"
+    |>.appendArgs #["-c", "printf '%s|%s|%s|%s|%s' \"$P_A\" \"$P_EMPTY\" \"${HOME-UNSET}\" \"$P_B\" \"${PATH:+SET}\""]
+    |>.setEnv "P_A" "first" |>.setEnv "P_EMPTY" "" |>.setEnv "P_B" "ok" |>.setEnv "P_A" "second"
+    |>.unsetEnv "HOME" |>.unsetEnv "P_B" |>.setEnv "P_B" "ok"
+    |>.withTimeoutMs 5000).exec
+  let rClearEmpty ← (Command.new "/bin/sh"
+    |>.appendArgs #["-c", "printf '%s|%s' \"${HOME-UNSET}\" \"${USER-UNSET}\""]
+    |>.clearEnv |>.withTimeoutMs 5000).exec
+  let rClearSet ← (Command.new "/bin/sh"
+    |>.appendArgs #["-c", "printf '%s|%s' \"${HOME-UNSET}\" \"$ONLY_THIS\""]
+    |>.clearEnv |>.setEnv "ONLY_THIS" "yes" |>.withTimeoutMs 5000).exec
+  let rBadEnv ← (Command.new "/bin/echo" |>.arg "x" |>.setEnv "BAD=KEY" "1").exec
+  let parentHomeStill := (← IO.getEnv "HOME").isSome
+  check "EnvPolicy.inherit and EnvPolicy.clear work cleanly, invalid keys fail closed, parent environ untouched" (
+    rEnv.succeeded && rEnv.stdout == "second||UNSET|ok|SET" &&
+    rClearEmpty.succeeded && rClearEmpty.stdout == "UNSET|UNSET" &&
+    rClearSet.succeeded && rClearSet.stdout == "UNSET|yes" &&
+    rBadEnv.status == .spawnFailed 22 && parentHomeStill
+  )
+
+  -- Timeout: immediate SIGKILL (killGraceMs=0), immediate some 0 timeout, and SIGTERM -> grace -> SIGKILL escalation
+  let rTo ← Process.exec "/bin/sleep" #["5"] { timeoutMs := some 120, killGraceMs := 0 }
+  let rToZero ← Process.exec "/bin/sleep" #["5"] { timeoutMs := some 0, killGraceMs := 0 }
+  let rGraceClean ← Process.exec "/bin/sh"
+    #["-c", "trap 'echo graceful_shutdown; exit 0' TERM; echo armed; while :; do /bin/sleep 0.05; done"]
+    { timeoutMs := some 150, killGraceMs := 1000 }
+  let rGraceEsc ← Process.exec "/bin/sh"
+    #["-c", "trap '' TERM; echo stubborn; while :; do /bin/sleep 0.05; done"]
+    { timeoutMs := some 120, killGraceMs := 120 }
+  check "timeout handles killGraceMs=0, some 0, graceful SIGTERM exit (timedOut=true & !succeeded), and SIGKILL escalation" (
+    rTo.timedOut && rTo.status == .signaled 9 && rTo.wallNs < 2000000000 &&
+    rToZero.timedOut && rToZero.status == .signaled 9 && rToZero.wallNs < 1000000000 &&
+    rGraceClean.timedOut && rGraceClean.status == .exited 0 && !rGraceClean.succeeded &&
+    rGraceClean.stdout.contains "graceful_shutdown" && rGraceClean.wallNs < 2000000000 &&
+    rGraceEsc.timedOut && rGraceEsc.status == .signaled 9 && rGraceEsc.wallNs < 2000000000
+  )
+
+  -- Orphaned detached grandchild holding stdout open does not hang AND is killed on child exit
+  let rGc ← Process.exec "/bin/sh" #["-c", "/bin/sleep 10 & echo $!; echo done"] { timeoutMs := some 2000 }
+  let gcPid := (rGc.stdoutTrimmed.splitOn "\n").headD ""
+  let mut gcGone := false
+  if !gcPid.isEmpty && gcPid.all Char.isDigit then
+    for _ in [0:40] do
+      let chk ← Process.exec "/bin/sh" #["-c", s!"kill -0 {gcPid} 2>/dev/null"] { timeoutMs := some 2000 }
+      if !chk.succeeded then
+        gcGone := true
+        break
+      IO.sleep 25
+  check "exec does not hang on grandchild holding stdout and sweeps orphaned pgid on exit"
+    (rGc.succeeded && !rGc.timedOut && rGc.wallNs < 1500000000 && gcGone)
+
+  -- Early stdout/stderr close before process exit still waits cleanly
+  let rEarlyClose ← Process.exec "/bin/sh" #["-c", "exec >&- 2>&-; /bin/sleep 0.05"] { timeoutMs := some 5000 }
+  check "exec waits cleanly after child closes stdout/stderr before exiting"
+    (rEarlyClose.succeeded && !rEarlyClose.timedOut && rEarlyClose.wallNs >= 35000000)
+
+  -- Relative cwd + relative executable + child PATH override/unset/empty + relative PATH under cwd
+  IO.FS.withTempDir fun tmp => do
+    let sub := tmp / "sub"
+    IO.FS.createDirAll sub
+    let script := sub / "run_probe"
+    IO.FS.writeFile script "#!/bin/sh\necho rel_path_ok\n"
+    let _ ← Process.exec "/bin/chmod" #["+x", script.toString] { timeoutMs := some 5000 }
+    let rRel ← Process.exec "./run_probe" #[] { cwd := some sub, timeoutMs := some 5000 }
+    let rPath ← (Command.new "run_probe" |>.setEnv "PATH" sub.toString |>.withTimeoutMs 5000).exec
+    let rRelPath ← (Command.new "run_probe" |>.withCwd tmp |>.setEnv "PATH" "sub" |>.withTimeoutMs 5000).exec
+    let rEmptyPath ← (Command.new "run_probe" |>.withCwd sub |>.setEnv "PATH" "" |>.withTimeoutMs 5000).exec
+    let rUnset ← (Command.new "run_probe" |>.unsetEnv "PATH" |>.withTimeoutMs 5000).exec
+    let rClearPath ← (Command.new "run_probe" |>.clearEnv |>.setEnv "PATH" sub.toString |>.withTimeoutMs 5000).exec
+    check "exec honors relative cwd/exe, PATH override/unset/clear, and refuses empty PATH='' cwd exec" (
+      rRel.succeeded && rRel.stdoutTrimmed == "rel_path_ok" &&
+      rPath.succeeded && rPath.stdoutTrimmed == "rel_path_ok" &&
+      rRelPath.succeeded && rRelPath.stdoutTrimmed == "rel_path_ok" &&
+      rEmptyPath.spawnErrno != 0 &&
+      rUnset.spawnErrno != 0 &&
+      rClearPath.succeeded && rClearPath.stdoutTrimmed == "rel_path_ok"
+    )
+
+  -- Flooding child still respects timeoutMs promptly
+  if let some pyBin ← Env.findInPath "python3" then
+    let t0 ← IO.monoNanosNow
+    let rFlood ← Process.exec pyBin.toString #["-c",
+      "import os\nchunk = b'X' * 65536\nwhile True:\n    try:\n        os.write(1, chunk)\n        os.write(2, chunk)\n    except OSError:\n        break\n"
+    ] { timeoutMs := some 250 }
+    let elapsed := (← IO.monoNanosNow) - t0
+    check "bounded draining enforces timeoutMs promptly against continuously flooding child"
+      (rFlood.timedOut && rFlood.status == .signaled 9 && elapsed < 3000000000)
+
+private def testExecStdio : IO Unit := do
+  -- Stdin.null returns immediate EOF
+  let rNull ← Process.exec "/bin/cat" #[] { stdin := .null, timeoutMs := some 2000 }
+  check "Stdin.null redirects stdin to /dev/null (cat exits immediately)"
+    (rNull.succeeded && rNull.stdoutBytes.isEmpty && rNull.wallNs < 1000000000)
+
+  -- Stdin.bytes: empty, small UTF-8, large >256 KiB duplex without deadlock, and early-exit EPIPE
+  let rEmptyIn ← (Command.new "/bin/cat" |>.withStdinBytes ByteArray.empty |>.withTimeoutMs 2000).exec
+  let rTextIn ← (Command.new "/bin/cat" |>.withStdinText "hello from stdin\n" |>.withTimeoutMs 2000).exec
+  let bigIn := ByteArray.mk (Array.replicate (300 * 1024) 0x41) -- 300 KiB > pipe buffer
+  let rBigIn ← (Command.new "/bin/cat" |>.withStdinBytes bigIn |>.withTimeoutMs 10000).exec
+  let rEarlyEpipe ← (Command.new "true" |>.withStdinBytes bigIn |>.withTimeoutMs 5000).exec
+  check "Stdin.bytes handles empty, text, >256 KiB bidirectional echo without deadlock, and early-exit EPIPE" (
+    rEmptyIn.succeeded && rEmptyIn.stdoutBytes.isEmpty &&
+    rTextIn.succeeded && rTextIn.stdout == "hello from stdin\n" &&
+    rBigIn.succeeded && rBigIn.stdoutBytes.size == bigIn.size && rBigIn.stdoutBytes == bigIn &&
+    rEarlyEpipe.succeeded
+  )
+
+  -- Stdin.file, StdoutTarget.file (trunc & append & >4 MiB), StderrTarget.file / toStdout / discard / inherit
+  IO.FS.withTempDir fun d => do
+    let inFile := d / "in.txt"
+    IO.FS.writeFile inFile "from_file_stdin\n"
+    let rFileIn ← (Command.new "/bin/cat" |>.withStdinFile inFile |>.withTimeoutMs 5000).exec
+    let rBadIn ← (Command.new "/bin/cat" |>.withStdinFile (d / "missing.txt") |>.withTimeoutMs 5000).exec
+
+    let outFile := d / "out.txt"
+    let rOut1 ← Process.exec "/bin/echo" #["line1"] { stdout := .file outFile false, timeoutMs := some 5000 }
+    let rOut2 ← Process.exec "/bin/echo" #["line2"] { stdout := .file outFile true, timeoutMs := some 5000 }
+    let outTxt ← IO.FS.readFile outFile
+
+    let bigFile := d / "big.bin"
+    let rBigFile ← Process.exec "/bin/sh" #["-c", "dd if=/dev/zero bs=65536 count=80 2>/dev/null | tr '\\0' 'A'"]
+      { stdout := .file bigFile false, timeoutMs := some 10000 }
+    let bigBytes ← IO.FS.readBinFile bigFile
+
+    let errFile := d / "err.txt"
+    let rErrFile ← Process.exec "/bin/sh" #["-c", "echo e1 >&2"]
+      { stderr := .file errFile false, timeoutMs := some 5000 }
+    let rErrApp ← Process.exec "/bin/sh" #["-c", "echo e2 >&2"]
+      { stderr := .file errFile true, timeoutMs := some 5000 }
+    let errTxt ← IO.FS.readFile errFile
+
+    let rMerged ← Process.exec "/bin/sh" #["-c", "echo out_part; echo err_part >&2"]
+      { stdout := .capture, stderr := .toStdout, timeoutMs := some 5000 }
+    let mergedFile := d / "merged.txt"
+    let rMergedFile ← Process.exec "/bin/sh" #["-c", "echo fo; echo fe >&2"]
+      { stdout := .file mergedFile false, stderr := .toStdout, timeoutMs := some 5000 }
+    let mergedTxt ← IO.FS.readFile mergedFile
+    let rMergedDiscard ← Process.exec "/bin/sh" #["-c", "echo x; echo y >&2"]
+      { stdout := .discard, stderr := .toStdout, timeoutMs := some 5000 }
+    let rDiscard ← Process.exec "/bin/sh" #["-c", "echo x; echo y >&2"]
+      { stdout := .discard, stderr := .discard, timeoutMs := some 5000 }
+    let rInherit ← Process.exec "true" #[]
+      { stdin := .inherit, stdout := .inherit, stderr := .inherit, timeoutMs := some 5000 }
+    let rEmptyOutPath ← Process.exec "/bin/echo" #["x"]
+      { stdout := .file ⟨""⟩ false, timeoutMs := some 5000 }
+    let rBadOutDir ← Process.exec "/bin/echo" #["x"]
+      { stdout := .file (d / "no_such_dir" / "out.txt") false, timeoutMs := some 5000 }
+    let rMergedTrunc ← Process.exec "/bin/sh" #["-c", "printf '0123456789'; printf 'abcdefghij' >&2"]
+      { stdout := .capture 8, stderr := .toStdout, timeoutMs := some 5000 }
+
+    check "file/append/discard/toStdout/inherit stdio routing, bad file errors, and >4 MiB file streaming work" (
+      rFileIn.succeeded && rFileIn.stdout == "from_file_stdin\n" && rBadIn.spawnErrno != 0 &&
+      rOut1.succeeded && rOut2.succeeded && outTxt == "line1\nline2\n" &&
+      rBigFile.succeeded && !rBigFile.stdoutTruncated && bigBytes.size == 5242880 &&
+      rErrFile.succeeded && rErrApp.succeeded && errTxt == "e1\ne2\n" &&
+      rMerged.succeeded && rMerged.stdout.contains "out_part" && rMerged.stdout.contains "err_part" &&
+      rMerged.stderrBytes.isEmpty &&
+      rMergedFile.succeeded && mergedTxt.contains "fo" && mergedTxt.contains "fe" &&
+      rMergedDiscard.succeeded && rMergedDiscard.stdoutBytes.isEmpty && rMergedDiscard.stderrBytes.isEmpty &&
+      rDiscard.succeeded && rDiscard.stdoutBytes.isEmpty && rDiscard.stderrBytes.isEmpty &&
+      rInherit.succeeded && rEmptyOutPath.status == .spawnFailed 22 &&
+      rBadOutDir.spawnErrno != 0 &&
+      rMergedTrunc.succeeded && rMergedTrunc.stdoutTruncated && rMergedTrunc.stdoutBytes.size == 8
+    )
+
+private def testPhaseTimingAndTelemetry : IO Unit := do
+  -- Phase timing: default PROCESS_TIMING_FD & custom envVar, READY/DONE protocol edge cases
+  let rPipeUnused ← Process.exec "/bin/sh" #["-c", "printf '%s' \"$MY_FD\""]
+    { env := .inherit #[("MY_FD", some "99")], phaseTiming := some { envVar := "MY_FD" }, timeoutMs := some 5000 }
+  let rDoneOnly ← Process.exec "/bin/sh" #["-c", "printf 'DONE\\n' >&3; echo ok"]
+    { phaseTiming := some {}, timeoutMs := some 5000 }
+  let rNoNl ← Process.exec "/bin/sh" #["-c", "printf 'READY' >&3; echo ok"]
+    { phaseTiming := some {}, timeoutMs := some 5000 }
+  let rSameWrite ← Process.exec "/bin/sh" #["-c", "printf 'READY\\nDONE\\n' >&3; echo ok"]
+    { phaseTiming := some {}, timeoutMs := some 5000 }
+  let rGcCtl ← Process.exec "/bin/sh" #["-c", "(/bin/sleep 5) >/dev/null 2>&1 & printf 'READY\\nDONE\\n' >&3; echo ok"]
+    { phaseTiming := some {}, timeoutMs := some 3000 }
+  let sameOk := match rSameWrite.phaseTiming with
+    | some pt => pt.sawDone && pt.steadyNs == 0 && pt.startupNs + pt.steadyNs + pt.teardownNs == rSameWrite.wallNs
+    | none    => false
+  check "phaseTiming handles custom envVar, unused pipe, DONE-only, no-newline, same-write, and grandchild fd3" (
+    rPipeUnused.succeeded && rPipeUnused.stdout == "3" && rPipeUnused.phaseTiming.isNone &&
+    rPipeUnused.effectiveWallNs == rPipeUnused.wallNs &&
+    rDoneOnly.succeeded && rDoneOnly.phaseTiming.isNone &&
+    rNoNl.succeeded && rNoNl.phaseTiming.isNone &&
+    rSameWrite.succeeded && sameOk &&
+    rGcCtl.succeeded && !rGcCtl.timedOut && rGcCtl.wallNs < 1500000000 && rGcCtl.phaseTiming.isSome
+  )
+
+  if let some pyBin ← Env.findInPath "python3" then
+    let rNulReady ← Process.exec pyBin.toString #["-c",
+      "import os\nfd = int(os.environ['PROCESS_TIMING_FD'])\nos.write(fd, b'READY\\x00\\n')\nprint('nul_ok')\n"
+    ] { phaseTiming := some {}, timeoutMs := some 5000 }
+    let rReadyDone ← Process.exec pyBin.toString #["-c",
+      "import os, time\nfd = int(os.environ['PROCESS_TIMING_FD'])\ntime.sleep(0.10)\nos.write(fd, b'READY\\n')\ntime.sleep(0.06)\nos.write(fd, b'DONE\\n')\ntime.sleep(0.10)\nprint('rd_ok')\n"
+    ] { phaseTiming := some {}, timeoutMs := some 10000 }
+    let rdOk := match rReadyDone.phaseTiming with
+      | some pt =>
+        pt.sawDone && pt.steadyNs >= 40000000 && pt.steadyNs <= 200000000 &&
+        pt.startupNs >= 70000000 && pt.teardownNs >= 70000000 &&
+        pt.startupNs + pt.steadyNs + pt.teardownNs == rReadyDone.wallNs &&
+        rReadyDone.effectiveWallNs == pt.steadyNs
+      | none => false
+    let rPartial ← Process.exec pyBin.toString #["-c",
+      "import os, time\nfd = int(os.environ['PROCESS_TIMING_FD'])\nos.write(fd, b'X'*200 + b'\\n')\nos.write(fd, b'RE')\ntime.sleep(0.05)\nos.write(fd, b'ADY\\r\\n')\ntime.sleep(0.06)\nos.write(fd, b'READY\\n')\nprint('p_ok')\n"
+    ] { phaseTiming := some {}, timeoutMs := some 10000 }
+    let partOk := match rPartial.phaseTiming with
+      | some pt =>
+        !pt.sawDone && pt.teardownNs == 0 && pt.steadyNs >= 40000000 &&
+        pt.startupNs >= 40000000 && pt.startupNs + pt.steadyNs == rPartial.wallNs
+      | none => false
+    check "phaseTiming rejects embedded NUL, brackets READY/DONE accurately, and handles CRLF/partial/exit-as-DONE"
+      (rNulReady.succeeded && rNulReady.phaseTiming.isNone &&
+       rReadyDone.succeeded && rReadyDone.stdoutTrimmed == "rd_ok" && rdOk &&
+       rPartial.succeeded && rPartial.stdoutTrimmed == "p_ok" && partOk)
+
+  -- ResourceUsage telemetry helpers + pidUsage
+  let mkUsage (inst? cyc? pCyc? : Option Nat) : ResourceUsage :=
+    { instructions := inst?, cycles := cyc?, pCoreCycles := pCyc? }
+  let myPid ← IO.Process.getPID
+  let uSelf ← Process.pidUsage myPid
+  let uZero ← Process.pidUsage 0
+  check "ResourceUsage.ipcX100/pCoreShareBps and pidUsage handle boundary values" (
+    (mkUsage (some 2500) (some 1000) (some 950)).ipcX100 == some 250 &&
+    (mkUsage (some 2500) (some 1000) (some 950)).pCoreShareBps == some 9500 &&
+    (mkUsage (some 2500) (some 1000) (some 0)).pCoreShareBps == some 0 &&
+    (mkUsage (some 2500) (some 1000) (some 1200)).pCoreShareBps == some 10000 &&
+    (mkUsage (some 0) (some 1000) (some 500)).ipcX100 == none &&
+    (mkUsage (some 2500) (some 0) (some 0)).pCoreShareBps == none &&
+    (mkUsage none (some 1000) none).ipcX100 == none &&
+    (mkUsage (some 2500) (some 1000) none).pCoreShareBps == none &&
+    myPid > 0 && (!System.Platform.isOSX || uSelf.peakMemBytes > 0) &&
+    uZero.peakMemBytes == 0 && uZero.cycles.isNone && uZero.pCoreCycles.isNone
+  )
+
+  -- Bare-metal macOS Apple Silicon RUSAGE_INFO_V6 + preferPCores
+  let rUname ← Process.exec "/usr/bin/uname" #["-sm"] { timeoutMs := some 5000 }
+  if rUname.succeeded && rUname.stdoutTrimmed == "Darwin arm64" then
+    let rVmm ← Process.exec "/usr/sbin/sysctl" #["-n", "kern.hv_vmm_present"] { timeoutMs := some 5000 }
+    let isVm := rVmm.succeeded && rVmm.stdoutTrimmed == "1"
+    if !isVm then
+      let hetero ← Process.hasHeterogeneousCores
+      let rCpu ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"]
+        { timeoutMs := some 5000, preferPCores := true }
+      let pOk :=
+        if hetero then
+          rCpu.usage.pCoreInstructions.isSome &&
+          (match rCpu.pCoreShareBps with | some p => p <= 10000 | none => false)
+        else
+          rCpu.pCoreShareBps.isNone
+      check "bare-metal macOS Apple Silicon populates instructions, cycles, IPC, and P-core share with preferPCores"
+        (rCpu.succeeded && rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome &&
+         rCpu.ipcX100.isSome && pOk)
+
+private def testWorker : IO Unit := do
+  -- Nonexistent executable, empty cwd, and invalid env fail immediately (both preferPCores false & true)
+  let bad1 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := false }
+  let bad2 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := true }
+  let badEnv ← Worker.spawn #["true"] { env := .inherit #[("A=B", some "1")] }
+  let badEmptyCwd ← Worker.spawn #["true"] { cwd := some ⟨""⟩ }
+  check "Worker.spawn rejects nonexistent executable, empty cwd, and invalid env keys immediately"
+    (bad1.toOption.isNone && bad2.toOption.isNone && badEnv.toOption.isNone && badEmptyCwd.toOption.isNone)
+
+  -- withWorker monad polymorphism (StateT Nat IO) + writeBytes(some 0) non-poisoning + empty writeBytes + abort + readLine after close
+  let (stRes, stFinal) ← StateT.run (s := (0 : Nat)) (Worker.withWorker #["/bin/cat"] fun w => do
+    modify (· + 1)
+    let wEmptyOk ← w.writeBytes ByteArray.empty (some 0)
+    let wZeroTo ← w.writeLine "not_sent" (some 0) -- must return false WITHOUT poisoning healthy worker
+    let wRealOk ← w.writeLine "still_healthy" (some 5000)
+    let rReal ← w.readLine (some 5000)
+    let cr ← w.close 2000
+    let wAfterClose ← w.writeBytes ByteArray.empty (some 5000)
+    let rAfterClose ← w.readLine (some 5000)
+    return (wEmptyOk && !wZeroTo && wRealOk && rReal == .line "still_healthy" &&
+            cr.succeeded && !wAfterClose && rAfterClose == .eof)
+  )
+  let abortOk ← match ← Worker.spawn #["/bin/sleep", "10"] {} with
+    | .ok w =>
+      let t0 ← IO.monoNanosNow
+      let cr ← w.abort
+      let el := (← IO.monoNanosNow) - t0
+      pure (cr.status == .signaled 9 && el < 1500000000)
+    | .error _ => pure false
+  check "Worker supports StateT polymorphism, writeBytes(some 0) non-poisoning, empty writeBytes, post-close EOF, and abort"
+    (stRes.toOption == some true && stFinal == 1 && abortOk)
+
+  -- maxLineBytes := 0 and immediate .lineTooLong without newline
+  let zeroCapRes ← Worker.withWorker #["/bin/sh", "-c", "printf '\\na\\n'"]
+    (opts := { maxLineBytes := 0 }) fun w => do
+      let rEmpty ← w.readLine (some 5000)
+      let rOver ← w.readLine (some 5000)
+      return (rEmpty == .line "" && rOver == .lineTooLong)
+  let noNlHugeRes ← Worker.withWorker #["/bin/sh", "-c", "printf '0123456789abcdef'; /bin/sleep 5"]
+    (opts := { maxLineBytes := 8 }) (graceMs := 0) fun w => do
+      let rOver ← w.readLine (some 2000)
+      discard <| w.abort
+      return rOver == .lineTooLong
+  check "Worker handles maxLineBytes := 0 and reports immediate .lineTooLong without waiting for newline"
+    (zeroCapRes.toOption == some true && noNlHugeRes.toOption == some true)
+
+  -- EnvPolicy.clear in Worker (verifies parent HOME is not leaked and PATH works)
+  let clearRes ← Worker.withWorker #["/bin/sh", "-c", "printf '%s|%s\\n' \"${HOME-UNSET}\" \"$K\""]
+    (opts := { env := .clear #[("K", "val")] }) fun w => w.readLine (some 5000)
+  check "Worker.spawn with EnvPolicy.clear isolates environment and works with withWorker"
+    (clearRes.toOption == some (.line "UNSET|val"))
+
+  -- withWorker aborts promptly on exception without waiting graceMs
+  let tEx0 ← IO.monoNanosNow
+  let exCaught ← try
+    let _ ← Worker.withWorker #["/bin/sleep", "10"] (graceMs := 5000) fun _w =>
+      (throw (IO.userError "boom") : IO Unit)
+    pure false
+  catch _ => pure true
+  let exEl := (← IO.monoNanosNow) - tEx0
+  check "Worker.withWorker aborts promptly on uncaught exception without stalling for graceMs"
+    (exCaught && exEl < 1500000000)
+
+  -- Worker.close (sendTerm := true): graceful SIGTERM exit vs SIGKILL escalation
+  match ← Worker.spawn #["/bin/sh", "-c", "trap 'echo term_ok >&2; exit 0' TERM; echo up; while :; do /bin/sleep 0.05; done"] {} with
+  | .ok w =>
+    let rUp ← w.readLine (some 5000)
+    let cr ← w.close (graceMs := 1500) (sendTerm := true)
+    check "Worker.close (sendTerm := true) lets child exit cleanly on SIGTERM"
+      (rUp == .line "up" && cr.succeeded && cr.stderr.contains "term_ok")
+  | .error e => throw <| IO.userError s!"worker sendTerm test failed: {e}"
+
+  match ← Worker.spawn #["/bin/sh", "-c", "trap '' TERM; echo up; while :; do /bin/sleep 0.05; done"] {} with
+  | .ok w =>
+    let rUp ← w.readLine (some 5000)
+    let t0 ← IO.monoNanosNow
+    let cr ← w.close (graceMs := 150) (sendTerm := true)
+    let el := (← IO.monoNanosNow) - t0
+    check "Worker.close (sendTerm := true) escalates to SIGKILL when child ignores SIGTERM"
+      (rUp == .line "up" && cr.status == .signaled 9 && el < 2000000000)
+  | .error e => throw <| IO.userError s!"worker sendTerm escalation test failed: {e}"
+
+  if let some pyBin ← Env.findInPath "python3" then
+    -- Interactive round-trip, writeBytes, timeoutMs := none / some 0, EPIPE after exit, concurrent close
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys\nfor line in sys.stdin:\n    s = line.strip()\n    sys.stdout.write('echo:' + s + '\\n')\n    sys.stdout.flush()\n    if s == 'quit':\n        sys.stderr.write('bye_err\\n')\n        sys.stderr.flush()\n        sys.exit(7)\n"
+    ] {} with
+    | .ok w =>
+      let pidLive ← w.pid
+      let uLive ← w.usage
+      let w1 ← w.writeBytes "ping\n".toUTF8 (some 5000)
+      let r1 ← w.readLine none
+      let rPoll ← w.readLine (some 0)
+      let w2 ← w.writeLine "quit" (some 5000)
+      let r2 ← w.readLine (some 5000)
+      let rEof ← w.readLine (some 5000)
+      let mut wAfterExit := true
+      for _ in [0:5] do
+        if !(← w.writeLine "after_exit" (some 1000)) then
+          wAfterExit := false
+          break
+        IO.sleep 20
+      let cA ← IO.asTask (prio := .dedicated) (w.close 2000)
+      let cB ← IO.asTask (prio := .dedicated) (w.close 2000)
+      let resA ← IO.ofExcept (← IO.wait cA)
+      let resB ← IO.ofExcept (← IO.wait cB)
+      let pidClosed ← w.pid
+      check "Worker writeBytes/writeLine/readLine (none & some 0), pid/usage, post-exit EPIPE, and concurrent close agree"
+        (pidLive > 0 && (!System.Platform.isOSX || uLive.peakMemBytes > 0) &&
+         w1 && r1 == .line "echo:ping" && rPoll == .timedOut && w2 && r2 == .line "echo:quit" &&
+         rEof == .eof && !wAfterExit && resA == resB && resA.status == .exited 7 &&
+         resA.stderr.contains "bye_err" && pidClosed == 0)
+    | .error e => throw <| IO.userError s!"worker interactive test failed: {e}"
+
+    -- Tail stderr retention after >64 KiB warnings AND maxStderrBytes := 0 draining
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys\nfor i in range(1500):\n    sys.stderr.write(f'warn_{i:04d}_' + 'W'*60 + '\\n')\nsys.stderr.write('TAIL_SENTINEL\\n')\nsys.stderr.flush()\nsys.exit(1)\n"
+    ] { maxStderrBytes := 64 * 1024 } with
+    | .ok w =>
+      let _ ← w.readLine (some 5000)
+      let cr ← w.close 2000
+      check "Worker stderr retains tail traceback after >64 KiB of warnings"
+        (cr.status == .exited 1 && cr.stderr.contains "TAIL_SENTINEL" && !cr.stderr.contains "warn_0000_")
+    | .error e => throw <| IO.userError s!"worker tail stderr test failed: {e}"
+
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys\nsys.stderr.write('X' * 131072)\nsys.stderr.flush()\nsys.stdout.write('ok\\n')\nsys.stdout.flush()\n"
+    ] { maxStderrBytes := 0 } with
+    | .ok w =>
+      let r1 ← w.readLine (some 5000)
+      let cr ← w.close 2000
+      check "Worker maxStderrBytes := 0 drains large stderr without deadlock and returns empty stderr"
+        (r1 == .line "ok" && cr.succeeded && cr.stderrBytes.isEmpty)
+    | .error e => throw <| IO.userError s!"worker zero-stderr test failed: {e}"
+
+    -- Small (< 4 KiB) stderr captured immediately even when detached setsid grandchild holds stderr open
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import subprocess, sys\nsys.stderr.write('tiny_err_msg\\n'); sys.stderr.flush()\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr, start_new_session=True)\nsys.stdout.write('ready\\n'); sys.stdout.flush()\n"
+    ] {} with
+    | .ok w =>
+      let rReady ← w.readLine (some 5000)
+      let cr ← w.close 2000
+      check "Worker captures < 4 KiB stderr immediately even when detached grandchild holds stderr open"
+        (rReady == .line "ready" && cr.succeeded && cr.stderr.contains "tiny_err_msg")
+    | .error e => throw <| IO.userError s!"worker small-stderr grandchild test failed: {e}"
+
+    -- Framing: timeout preserves next lines, CRLF, partial writes, custom maxLineBytes recovery, NUL/non-UTF-8, EOF without \n
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys, time\ntime.sleep(0.15)\nsys.stdout.buffer.write(b'\\x00p1')\nsys.stdout.buffer.flush()\ntime.sleep(0.05)\nsys.stdout.buffer.write(b'_\\xffp2\\r\\n')\nsys.stdout.buffer.write(b'A' * 300 + b'\\n')\nsys.stdout.buffer.write(b'after_huge\\n')\nsys.stdout.buffer.write(b'eof_no_nl')\nsys.stdout.buffer.flush()\n"
+    ] { maxLineBytes := 128 } with
+    | .ok w =>
+      let rTo ← w.readLine (some 40)
+      let r1 ← w.readLine (some 5000)
+      let rHuge ← w.readLine (some 5000)
+      let r2 ← w.readLine (some 5000)
+      let r3 ← w.readLine (some 5000)
+      let rEof ← w.readLine (some 5000)
+      let cr ← w.close 2000
+      let r1Ok := match r1 with | .line s => s.contains "p1_" && s.contains "p2" | _ => false
+      check "Worker readLine preserves lines after timeout, handles NUL/non-UTF-8/CRLF/EOF-no-NL, and recovers after maxLineBytes"
+        (rTo == .timedOut && r1Ok && rHuge == .lineTooLong && r2 == .line "after_huge" &&
+         r3 == .line "eof_no_nl" && rEof == .eof && cr.succeeded)
+    | .error e => throw <| IO.userError s!"worker framing test failed: {e}"
+
+    -- Pipe-backpressure writeLine timeout marks handle broken so close kills immediately
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys, time\nsys.stdout.write('up\\n'); sys.stdout.flush()\ntime.sleep(5)\n"
+    ] {} with
+    | .ok w =>
+      let _ ← w.readLine (some 5000)
+      let bigPayload := String.ofList (List.replicate (2 * 1024 * 1024) 'Z')
+      let wTimedOut := !(← w.writeLine bigPayload (some 80))
+      let t0 ← IO.monoNanosNow
+      let cr ← w.close 2000
+      let el := (← IO.monoNanosNow) - t0
+      check "Worker writeLine timeout marks handle broken so close kills promptly without burning graceMs"
+        (wTimedOut && cr.status == .signaled 9 && el < 1000000000)
+    | .error e => throw <| IO.userError s!"worker write-timeout test failed: {e}"
+
+    -- Orphaned grandchild holding stderr open is swept on close
+    match ← Worker.spawn #["/bin/sh", "-c", "/bin/sleep 10 >&2 & echo $!; exit 0"] {} with
+    | .ok w =>
+      let rReady ← w.readLine (some 5000)
+      let gcPid := match rReady with | .line s => s.trimAscii.toString | _ => ""
+      let t0 ← IO.monoNanosNow
+      let cr ← w.close 2000
+      let el := (← IO.monoNanosNow) - t0
+      let mut gcDead := false
+      if !gcPid.isEmpty && gcPid.all Char.isDigit then
+        for _ in [0:40] do
+          let chk ← Process.exec "/bin/sh" #["-c", s!"kill -0 {gcPid} 2>/dev/null"] { timeoutMs := some 2000 }
+          if !chk.succeeded then
+            gcDead := true
+            break
+          IO.sleep 25
+      check "Worker.close kills orphaned grandchild holding stderr open promptly"
+        (!gcPid.isEmpty && cr.succeeded && el < 2000000000 && gcDead)
+    | .error e => throw <| IO.userError s!"worker grandchild test failed: {e}"
+
+  -- Worker PATH override/unset/clear/relative exe/cwd validation
+  IO.FS.withTempDir fun pDir => do
+    let binDir := pDir / "custom_bin"
+    IO.FS.createDirAll binDir
+    let customExe := binDir / "proc_path_probe"
+    IO.FS.writeFile customExe "#!/bin/sh\necho worker_path_ok\n"
+    let _ ← Process.exec "/bin/chmod" #["+x", customExe.toString] { timeoutMs := some 5000 }
+    let wFound ← Worker.withWorker #["proc_path_probe"]
+      (opts := { cwd := some pDir, env := .inherit #[("PATH", some "custom_bin")] }) fun w => w.readLine (some 5000)
+    let wClearFound ← Worker.withWorker #["proc_path_probe"]
+      (opts := { cwd := some pDir, env := .clear #[("PATH", binDir.toString)] }) fun w => w.readLine (some 5000)
+    let wClearMiss ← Worker.spawn #["proc_path_probe"] { cwd := some pDir, env := .clear #[] }
+    let wUnsetMiss ← Worker.spawn #["proc_path_probe"] { cwd := some pDir, env := .inherit #[("PATH", none)] }
+    let wEmptyPathMiss ← Worker.spawn #["proc_path_probe"] { cwd := some binDir, env := .inherit #[("PATH", some "")] }
+    let wRelExe ← Worker.withWorker #["./custom_bin/proc_path_probe"]
+      (opts := { cwd := some pDir }) fun w => w.readLine (some 5000)
+    let wBadCwd ← Worker.spawn #["true"] { cwd := some (pDir / "no_such_cwd") }
+    check "Worker.spawn honors PATH override/unset/clear/empty, relative exe, and cwd validation" (
+      wFound.toOption == some (.line "worker_path_ok") &&
+      wClearFound.toOption == some (.line "worker_path_ok") &&
+      wClearMiss.toOption.isNone && wUnsetMiss.toOption.isNone &&
+      wEmptyPathMiss.toOption.isNone &&
+      wRelExe.toOption == some (.line "worker_path_ok") && wBadCwd.toOption.isNone
+    )
+
+private def testFSAndLock : IO Unit := do
+  -- isExecutable & lstatType? (including FIFO non-regular rejection)
+  IO.FS.withTempDir fun d => do
+    let nonExec := d / "noexec"
+    let yesExec := d / "yesexec"
+    let subDir := d / "adir"
+    let dang := d / "dang"
+    let fifo := d / "afifo"
+    IO.FS.writeFile nonExec "#!/bin/sh\n"
+    IO.FS.writeFile yesExec "#!/bin/sh\n"
+    IO.FS.createDirAll subDir
+    let _ ← Process.exec "/bin/chmod" #["0644", nonExec.toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0755", yesExec.toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "ln" #["-s", "--", "/tmp/no_such_target_999", dang.toString] { timeoutMs := some 5000 }
+    let rFifo ← Process.exec "mkfifo" #["-m", "0755", fifo.toString] { timeoutMs := some 5000 }
+    let fifoNotExec ← if rFifo.succeeded then pure !(← FS.isExecutable fifo) else pure true
+    check "FS.isExecutable and FS.lstatType? classify files, dirs, FIFOs, and dangling symlinks" (
+      !(← FS.isExecutable nonExec) && !(← FS.isExecutable subDir) && (← FS.isExecutable yesExec) &&
+      fifoNotExec &&
+      (← FS.lstatType? yesExec) == some .file && (← FS.lstatType? subDir) == some .dir &&
+      (← FS.lstatType? dang) == some .symlink && (← FS.lstatType? (d / "missing")).isNone
+    )
+
+  -- unlinkSymlinkSafe: unlockParents=false preserves RO dir mode; unlockParents=true unlocks; blocks swaps
+  IO.FS.withTempDir fun d => do
+    let wt := d / "wt"
+    let ext := d / "ext"
+    IO.FS.createDirAll (wt / "ro_dir")
+    IO.FS.createDirAll (wt / "zero_dir")
+    IO.FS.createDirAll ext
+    let _ ← Process.exec "ln" #["-s", "--", ext.toString, (wt / "ro_dir" / "pkg").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "ln" #["-s", "--", ext.toString, (wt / "zero_dir" / "pkg").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0555", (wt / "ro_dir").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0000", (wt / "zero_dir").toString] { timeoutMs := some 5000 }
+    -- Default unlockParents := false must NOT chmod 0555 parent
+    let noUnlockFail := !(← FS.unlinkSymlinkSafe wt "ro_dir/pkg" (unlockParents := false))
+    let stillRo := (← lstatMode? (wt / "ro_dir")) == some 0o555
+    -- unlockParents := true unlocks 0555 & 0000 parents and unlinks
+    let okRo ← FS.unlinkSymlinkSafe wt "ro_dir/pkg" (unlockParents := true)
+    let goneRo := (← FS.lstatType? (wt / "ro_dir" / "pkg")).isNone
+    let okZero ← FS.unlinkSymlinkSafe wt "zero_dir/pkg" (unlockParents := true)
+    let goneZero := (← FS.lstatType? (wt / "zero_dir" / "pkg")).isNone
+    -- Parent symlink swap & non-symlink leaves refused
+    IO.FS.writeFile (wt / "reg.txt") "x\n"
+    let _ ← Process.exec "ln" #["-s", "--", ext.toString, (ext / "pkg").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "ln" #["-s", "--", ext.toString, (wt / "swapped").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0555", ext.toString] { timeoutMs := some 5000 }
+    try
+      let swapFail := !(← FS.unlinkSymlinkSafe wt "swapped/pkg" (unlockParents := true))
+      let extPkgStill := (← FS.lstatType? (ext / "pkg")) == some .symlink
+      let extModeStill := (← lstatMode? ext) == some 0o555
+      let rootSym := d / "root_link"
+      let _ ← Process.exec "ln" #["-s", "--", wt.toString, rootSym.toString] { timeoutMs := some 5000 }
+      let rootSymFail := !(← FS.unlinkSymlinkSafe rootSym "ro_dir/no_such_link")
+      let trailRootFail := !(← FS.unlinkSymlinkSafe ⟨s!"{wt}/"⟩ "ro_dir/no_such_link")
+      let missBadRelFail := !(← FS.unlinkSymlinkSafe (d / "no_such_wt") "../ext/pkg")
+      let regFail := !(← FS.unlinkSymlinkSafe wt "reg.txt")
+      let dirLeafFail := !(← FS.unlinkSymlinkSafe wt "ro_dir")
+      let badRelsFail :=
+        !(← FS.unlinkSymlinkSafe wt "") &&
+        !(← FS.unlinkSymlinkSafe wt ".") &&
+        !(← FS.unlinkSymlinkSafe wt "/abs") &&
+        !(← FS.unlinkSymlinkSafe wt "a//b") &&
+        !(← FS.unlinkSymlinkSafe wt "a/b/") &&
+        !(← FS.unlinkSymlinkSafe wt "../ext/pkg")
+      let missingOk ← FS.unlinkSymlinkSafe wt "ro_dir/no_such_link"
+      check "FS.unlinkSymlinkSafe respects unlockParents, unlinks safely, and blocks symlink swaps / bad paths"
+        (noUnlockFail && stillRo && okRo && goneRo && okZero && goneZero &&
+         swapFail && extPkgStill && extModeStill && rootSymFail && trailRootFail &&
+         missBadRelFail && regFail && dirLeafFail && badRelsFail && missingOk)
+    finally
+      let _ ← Process.exec "/bin/chmod" #["0755", ext.toString] { timeoutMs := some 5000 }
+
+  -- chmodTreeNoFollow: default 0o700/0o600 and custom mode bits without touching external symlinks
+  IO.FS.withTempDir fun d => do
+    let wt := d / "wt"
+    let extFile := d / "ext_ro.txt"
+    let extDir := d / "ext_ro_dir"
+    IO.FS.createDirAll (wt / "ro_sub")
+    IO.FS.createDirAll (wt / "zero_sub")
+    IO.FS.createDirAll extDir
+    IO.FS.writeFile (wt / "ro_sub" / "in.txt") "in\n"
+    IO.FS.writeFile (wt / "zero_sub" / "z.txt") "z\n"
+    IO.FS.writeFile extFile "ext\n"
+    let _ ← Process.exec "ln" #["-s", "--", extFile.toString, (wt / "ext_file_link").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "ln" #["-s", "--", extDir.toString, (wt / "ext_dir_link").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0444", (wt / "ro_sub" / "in.txt").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0444", (wt / "ro_sub").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0000", (wt / "zero_sub" / "z.txt").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0000", (wt / "zero_sub").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0444", extFile.toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "/bin/chmod" #["0555", extDir.toString] { timeoutMs := some 5000 }
+    try
+      let okCh ← FS.chmodTreeNoFollow wt
+      let rejSlash := !(← FS.chmodTreeNoFollow ⟨s!"{wt}/"⟩)
+      let rejSymRoot := !(← FS.chmodTreeNoFollow (wt / "ext_dir_link"))
+      let missingRootOk ← FS.chmodTreeNoFollow (d / "does_not_exist_tree")
+      let customFile := wt / "ro_sub" / "custom.txt"
+      IO.FS.writeFile customFile "c\n"
+      let _ ← Process.exec "/bin/chmod" #["0600", customFile.toString] { timeoutMs := some 5000 }
+      let okCustom ← FS.chmodTreeNoFollow wt (dirAddBits := 0o750) (fileAddBits := 0o640)
+      let customMode := (← lstatMode? customFile).map (· &&& 0o640) == some 0o640
+      let inMode := (← lstatMode? (wt / "ro_sub" / "in.txt")).map (· &&& 0o600) == some 0o600
+      let zMode := (← lstatMode? (wt / "zero_sub" / "z.txt")).map (· &&& 0o600) == some 0o600
+      let extFileStill := (← lstatMode? extFile) == some 0o444
+      let extDirStill := (← lstatMode? extDir) == some 0o555
+      check "FS.chmodTreeNoFollow unlocks internal tree, handles custom bits/ENOENT/symlinks without touching external targets"
+        (okCh && rejSlash && rejSymRoot && missingRootOk && okCustom && customMode &&
+         inMode && zMode && extFileStill && extDirStill)
+    finally
+      let _ ← Process.exec "/bin/chmod" #["0644", extFile.toString] { timeoutMs := some 5000 }
+      let _ ← Process.exec "/bin/chmod" #["0755", extDir.toString] { timeoutMs := some 5000 }
+
+  -- supportsCowClone on macOS APFS
+  if System.Platform.isOSX then
+    IO.FS.withTempDir fun d => do
+      let src := d / "src"
+      let dst := d / "dst"
+      IO.FS.createDirAll src
+      IO.FS.createDirAll dst
+      check "FS.supportsCowClone detects APFS CoW support on macOS" (← FS.supportsCowClone src dst)
+
+  -- writeFileAtomic & writeFileAtomicInDir + Lock full matrix
+  IO.FS.withTempDir fun d => do
+    let dirReal ← IO.FS.realPath d
+    let snap := dirReal / "snap.json"
+    let w1 ← FS.writeFileAtomic snap "v1\n".toUTF8 (overwrite := false)
+    let mode1 ← lstatMode? snap
+    let wDup ← FS.writeFileAtomic snap "clobber\n".toUTF8 (overwrite := false)
+    let txt1 ← IO.FS.readFile snap
+    let wOv ← FS.writeFileAtomic snap "v2\n".toUTF8 (overwrite := true)
+    let txt2 ← IO.FS.readFile snap
+    let _ ← Process.exec "ln" #["-s", "--", "/tmp/no_such_atomic_target_999", (dirReal / "dang.json").toString] { timeoutMs := some 5000 }
+    let _ ← Process.exec "ln" #["-s", "--", snap.toString, (dirReal / "sym.json").toString] { timeoutMs := some 5000 }
+    IO.FS.createDirAll (dirReal / "adir")
+    let symParent := dirReal / "sym_parent"
+    let _ ← Process.exec "ln" #["-s", "--", (dirReal / "adir").toString, symParent.toString] { timeoutMs := some 5000 }
+    let wDang ← FS.writeFileAtomic (dirReal / "dang.json") "x".toUTF8 (overwrite := true)
+    let wDangNoOv ← FS.writeFileAtomic (dirReal / "dang.json") "x".toUTF8 (overwrite := false)
+    let wSym ← FS.writeFileAtomic (dirReal / "sym.json") "x".toUTF8 (overwrite := true)
+    let wDir ← FS.writeFileAtomic (dirReal / "adir") "x".toUTF8 (overwrite := true)
+    let wSymPar ← FS.writeFileAtomic (symParent / "x.json") "x".toUTF8 (overwrite := true)
+    let wBadLeaf ← FS.writeFileAtomicInDir dirReal "../escape.json" "x".toUTF8 (overwrite := true)
+    let wTrailDir ← FS.writeFileAtomicInDir ⟨s!"{dirReal}/"⟩ "x.json" "x".toUTF8 (overwrite := true)
+    -- Double-slash path (e.g. macOS `$TMPDIR` with trailing `/` joined via `/ "file"`) must succeed
+    let dblSlashPath : System.FilePath := System.FilePath.mk s!"{dirReal}/" / "double_slash.json"
+    let wDblSlash ← FS.writeFileAtomic dblSlashPath "ok\n".toUTF8 (overwrite := false)
+    -- Long filename (>= 240 bytes) falls back to short temp name cleanly
+    let longLeaf := String.ofList (List.replicate 235 'a') ++ ".txt"
+    let wLongLeaf ← FS.writeFileAtomicInDir dirReal longLeaf "long\n".toUTF8 (overwrite := false)
+    let wBadPaths :=
+      (match ← FS.writeFileAtomic ⟨""⟩ "x".toUTF8 with | .ioError _ => true | _ => false) &&
+      (match ← FS.writeFileAtomic ⟨"/"⟩ "x".toUTF8 with | .ioError _ => true | _ => false) &&
+      (match ← FS.writeFileAtomic ⟨"."⟩ "x".toUTF8 with | .ioError _ => true | _ => false) &&
+      (match ← FS.writeFileAtomic ⟨".."⟩ "x".toUTF8 with | .ioError _ => true | _ => false) &&
+      (match ← FS.writeFileAtomic ⟨s!"{dirReal}/"⟩ "x".toUTF8 with | .ioError _ => true | _ => false)
+    let noTmps := !(← dirReal.readDir).any fun e => e.fileName.endsWith ".tmp"
+
+    -- Lock: exclusive, shared, try*, Guard.release idempotency, symlink/invalid refusal, exception release, StateT polymorphism, cross-process flock
+    let lockPath := dirReal / ".test.lock"
+    let (exStRes, exStN) ← StateT.run (s := (0 : Nat)) (Lock.withExclusive lockPath (do modify (· + 1); return "ex_ok"))
+    let _ ← Process.exec "ln" #["-s", "--", lockPath.toString, (dirReal / ".sym.lock").toString] { timeoutMs := some 5000 }
+    let symLockFail := (← Lock.withExclusive (dirReal / ".sym.lock") (pure "bad")).toOption.isNone
+    let invalidLocksFail :=
+      (← Lock.acquireExclusive ⟨""⟩).toOption.isNone &&
+      (← Lock.acquireExclusive ⟨"/tmp/bad\x00.lock"⟩).toOption.isNone &&
+      (← Lock.acquireExclusive ⟨s!"{dirReal}/"⟩).toOption.isNone &&
+      (← Lock.acquireExclusive (dirReal / "adir")).toOption.isNone &&
+      (← Lock.acquireExclusive (dirReal / "dang.json")).toOption.isNone
+    let threwAndReleased ← do
+      let threw ← try
+        let _ ← Lock.withExclusive lockPath (throw (IO.userError "boom") : IO Unit)
+        pure false
+      catch _ => pure true
+      let relock ← Lock.tryWithExclusive lockPath (pure true)
+      let shThrew ← try
+        let _ ← Lock.withShared lockPath (throw (IO.userError "boom2") : IO Unit)
+        pure false
+      catch _ => pure true
+      let relock2 ← Lock.tryWithExclusive lockPath (pure true)
+      pure (threw && relock.toOption == some (some true) && shThrew && relock2.toOption == some (some true))
+    let sharedMatrixOk ← do
+      match ← Lock.tryAcquireShared lockPath with
+      | .error _ | .ok none => pure false
+      | .ok (some g1) =>
+        let innerOk ← try
+          let sh2 ← Lock.withShared lockPath (pure true)
+          let trySh ← Lock.tryWithShared lockPath (pure true)
+          let exBlocked := (← Lock.tryWithExclusive lockPath (pure true)).toOption == some none
+          pure (sh2.toOption == some true && trySh.toOption == some (some true) && exBlocked)
+        finally
+          g1.release
+          g1.release -- idempotent double release
+        let exAfter ← match ← Lock.tryAcquireExclusive lockPath with
+          | .ok (some gEx) => gEx.release; pure true
+          | _ => pure false
+        pure (innerOk && exAfter)
+    let exBlocksShared ← do
+      match ← Lock.acquireExclusive lockPath with
+      | .error _ => pure false
+      | .ok g =>
+        let blocked ← try
+          pure ((← Lock.tryWithShared lockPath (pure true)).toOption == some none)
+        finally
+          g.release
+        pure blocked
+    let crossProcOk ←
+      if let some pyBin ← Env.findInPath "python3" then
+        let rCont ← Lock.withExclusive lockPath do
+          let chk ← Process.exec pyBin.toString #["-c",
+            "import fcntl, sys\nf = open(sys.argv[1], 'a')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('ACQUIRED')\nexcept BlockingIOError:\n    print('BLOCKED')\n",
+            lockPath.toString] { timeoutMs := some 5000 }
+          return chk.succeeded && chk.stdoutTrimmed == "BLOCKED"
+        pure (rCont.toOption == some true)
+      else pure true
+
+    check "FS.writeFileAtomic and Lock enforce atomic no-clobber, 0600 mode, double-slash normalization, symlink safety, shared/exclusive flock, StateT polymorphism, and idempotent release"
+      (w1 == .ok && mode1 == some 0o600 && wDup == .alreadyExists && txt1 == "v1\n" &&
+       wOv == .ok && txt2 == "v2\n" && wDang == .nonRegularTarget && wDangNoOv == .nonRegularTarget &&
+       wSym == .nonRegularTarget &&
+       wDir == .nonRegularTarget && (match wSymPar with | .ioError _ => true | _ => false) &&
+       (match wBadLeaf with | .ioError _ => true | _ => false) &&
+       (match wTrailDir with | .ioError _ => true | _ => false) &&
+       wDblSlash == .ok && wLongLeaf == .ok && wBadPaths && noTmps &&
+       exStRes.toOption == some "ex_ok" && exStN == 1 && symLockFail && invalidLocksFail &&
+       threwAndReleased && sharedMatrixOk && exBlocksShared && crossProcOk)
+
+def main : IO UInt32 := do
+  testArgv
+  testEnv
+  testExecCore
+  testExecStdio
+  testPhaseTimingAndTelemetry
+  testWorker
+  testFSAndLock
+  IO.println "All lean-process tests passed!"
+  return 0
