@@ -21,8 +21,10 @@ def sanitizeLinkFlags : Array String :=
     | some "all"   => #["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     | _            => #[]
 
-package «lean-process» where
-  leanOptions := if strictWarnings then #[⟨`warningAsError, true⟩] else #[]
+package process where
+  leanOptions :=
+    #[⟨`doc.verso, true⟩, ⟨`doc.verso.module, true⟩] ++
+    (if strictWarnings then #[⟨`warningAsError, true⟩] else #[])
   moreLinkArgs := sanitizeLinkFlags
 
 extern_lib libprocess_shim pkg := do

@@ -33,10 +33,10 @@ extracted into a standalone, zero-dependency Lean 4 + C99 POSIX library.
 
 ## Installation
 
-Add `lean-process` to your `lakefile.lean`:
+Add `process` to your `lakefile.lean`:
 
 ```lean
-require «lean-process» from git
+require process from git
   "https://github.com/Julian/lean-process" @ "v2026.12.0"
 ```
 
@@ -44,7 +44,7 @@ Or `lakefile.toml`:
 
 ```toml
 [[require]]
-name = "lean-process"
+name = "process"
 git = "https://github.com/Julian/lean-process"
 rev = "v2026.12.0"
 ```
@@ -152,6 +152,20 @@ LEAN_CC=/usr/bin/cc UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 prek run --all-files
 zizmor --no-progress --pedantic --strict-collection .
 gh actions-lock --verify
+```
+
+### Documentation (Verso)
+
+All library docstrings in `Process/*.lean` are compiled with Lean's built-in Verso checker
+(`doc.verso = true`, `doc.verso.module = true`, zero external dependencies for downstream users).
+
+A standalone nested Verso manual package lives in `docs/` (`docs/lakefile.toml`) and is published
+to GitHub Pages via `.github/workflows/docs.yml`. To build and preview it locally:
+
+```bash
+lake -d docs build process-manual
+lake -d docs exe process-manual --output docs/_out
+python3 -m http.server -d docs/_out/html-multi 8000
 ```
 
 ### Self-benchmarking & profiling with Melpomene

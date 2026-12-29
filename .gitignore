@@ -1,5 +1,6 @@
 .lake/
 .melpomene/
+_out/
 build/
 dist/
 *.o

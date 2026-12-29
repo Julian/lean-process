@@ -1,11 +1,20 @@
+/-!
+# Core Process Types ({lit}`Process.Types`)
+
+Configuration types ({lit}`EnvPolicy`, {lit}`Stdin`, {lit}`StdoutTarget`, {lit}`StderrTarget`,
+{lit}`PhaseTimingConfig`, {lit}`ExecOptions`), the fluent {lit}`Command` builder, and outcome types
+({lit}`ExitStatus`, {lit}`PhaseTiming`, {lit}`ResourceUsage`, {lit}`ExecResult`, {lit}`ExecError`).
+-/
 namespace Process
 
 /-- Process environment policy for spawned children.
-    - `inherit overrides`: inherit parent `environ` and apply ordered `(key, some val)` sets and
-      `(key, none)` unsets (last-wins per key).
-    - `clear vars`: start from an empty environment containing only `vars` (last-wins per key). -/
+* {lit}`inherit overrides`: inherit the parent {lit}`environ` and apply ordered {lit}`(key, some val)` sets
+  and {lit}`(key, none)` unsets (last-wins per key).
+* {lit}`clear vars`: start from an empty environment containing only {lit}`vars` (last-wins per key). -/
 inductive EnvPolicy where
+  /-- Inherit the parent {lit}`environ` and apply ordered {lit}`(key, some val)` sets and {lit}`(key, none)` unsets (last-wins per key). -/
   | inherit (overrides : Array (String × Option String) := #[])
+  /-- Start from an empty environment containing only {name}`vars` (last-wins per key). -/
   | clear   (vars : Array (String × String) := #[])
   deriving Repr, BEq
 
@@ -13,15 +22,15 @@ instance : Inhabited EnvPolicy := ⟨.inherit #[]⟩
 
 /-- Standard input configuration for one-shot process execution. -/
 inductive Stdin where
-  /-- Redirect stdin from `/dev/null` (immediate EOF). -/
+  /-- Redirect stdin from {lit}`/dev/null` (immediate EOF). -/
   | null
   /-- Feed raw bytes to child stdin asynchronously via a pipe, closing on EOF.
-      Note: an empty `ByteArray` is fast-pathed to `/dev/null` (immediate EOF). -/
+      Note: an empty {name}`ByteArray` is fast-pathed to {lit}`/dev/null` (immediate EOF). -/
   | bytes   (data : ByteArray)
-  /-- Redirect stdin from an existing file (opened in the parent before `chdir(cwd)`,
+  /-- Redirect stdin from an existing file (opened in the parent before {lit}`chdir(cwd)`,
       so relative paths resolve against the parent's current working directory). -/
   | file    (path : System.FilePath)
-  /-- Inherit the parent's stdin descriptor (note: children run in a new session via `setsid`). -/
+  /-- Inherit the parent's stdin descriptor (note: children run in a new session via {lit}`setsid`). -/
   | inherit
   deriving Repr, BEq
 
@@ -29,13 +38,13 @@ instance : Inhabited Stdin := ⟨.null⟩
 
 /-- Standard output configuration for one-shot process execution. -/
 inductive StdoutTarget where
-  /-- Capture stdout into memory up to `maxBytes` (default 4 MiB); excess bytes are drained and discarded. -/
+  /-- Capture stdout into memory up to {name}`maxBytes` (default 4 MiB); excess bytes are drained and discarded. -/
   | capture (maxBytes : Nat := 4 * 1024 * 1024)
-  /-- Stream stdout directly to `path` (truncated unless `append := true`).
-      Opened in the parent before `chdir(cwd)`, so relative paths resolve against
+  /-- Stream stdout directly to {name}`path` (truncated unless {lean}`append` is {lean}`true`).
+      Opened in the parent before {lit}`chdir(cwd)`, so relative paths resolve against
       the parent's current working directory. -/
   | file    (path : System.FilePath) (append : Bool := false)
-  /-- Redirect stdout to `/dev/null`. -/
+  /-- Redirect stdout to {lit}`/dev/null`. -/
   | discard
   /-- Inherit the parent's stdout descriptor. -/
   | inherit
@@ -45,15 +54,15 @@ instance : Inhabited StdoutTarget := ⟨.capture⟩
 
 /-- Standard error configuration for one-shot process execution. -/
 inductive StderrTarget where
-  /-- Capture stderr into memory up to `maxBytes` (default 4 MiB); excess bytes are drained and discarded. -/
+  /-- Capture stderr into memory up to {name}`maxBytes` (default 4 MiB); excess bytes are drained and discarded. -/
   | capture  (maxBytes : Nat := 4 * 1024 * 1024)
-  /-- Stream stderr directly to `path` (truncated unless `append := true`).
-      Opened in the parent before `chdir(cwd)`, so relative paths resolve against
+  /-- Stream stderr directly to {name}`path` (truncated unless {lean}`append` is {lean}`true`).
+      Opened in the parent before {lit}`chdir(cwd)`, so relative paths resolve against
       the parent's current working directory. -/
   | file     (path : System.FilePath) (append : Bool := false)
-  /-- Merge stderr into whatever target stdout is routed to (`2>&1`). -/
+  /-- Merge stderr into whatever target stdout is routed to ({lit}`2>&1`). -/
   | toStdout
-  /-- Redirect stderr to `/dev/null`. -/
+  /-- Redirect stderr to {lit}`/dev/null`. -/
   | discard
   /-- Inherit the parent's stderr descriptor. -/
   | inherit
@@ -62,36 +71,48 @@ inductive StderrTarget where
 instance : Inhabited StderrTarget := ⟨.capture⟩
 
 /-- Optional child-to-parent monotonic phase-timing control pipe on child fd 3.
-    The parent sets `envVar = "3"` in the child environment; the child may write
-    `READY\n` and optionally `DONE\n` to fd 3 to bracket steady-state execution
+    The parent sets {lit}`envVar = "3"` in the child environment; the child may write
+    {lit}`READY\n` and optionally {lit}`DONE\n` to fd 3 to bracket steady-state execution
     using the parent's monotonic clock. -/
 structure PhaseTimingConfig where
+  /-- Environment variable name set to {lean}`"3"` in the child process. -/
   envVar : String := "PROCESS_TIMING_FD"
   deriving Repr, BEq
 
 instance : Inhabited PhaseTimingConfig := ⟨{}⟩
 
-/-- Monotonic phase breakdown observed when a child emits `READY\n` (and optionally `DONE\n`)
-    on the phase-timing control pipe. Always satisfies `startupNs + steadyNs + teardownNs == wallNs`. -/
+/-- Monotonic phase breakdown observed when a child emits {lit}`READY\n` (and optionally {lit}`DONE\n`)
+    on the phase-timing control pipe. Always satisfies {lit}`startupNs + steadyNs + teardownNs == wallNs`. -/
 structure PhaseTiming where
+  /-- Monotonic nanoseconds from spawn until {lit}`READY\n` was received. -/
   startupNs  : Nat
+  /-- Monotonic nanoseconds from {lit}`READY\n` until {lit}`DONE\n` (or child exit if {lit}`DONE\n` was not sent). -/
   steadyNs   : Nat
+  /-- Monotonic nanoseconds from {lit}`DONE\n` until child exit ({lean}`0` when {lit}`DONE\n` was not sent). -/
   teardownNs : Nat
+  /-- {lean}`true` when an explicit {lit}`DONE\n` line was received after {lit}`READY\n`. -/
   sawDone    : Bool
   deriving Repr, BEq, Inhabited
 
 /-- CPU, memory, and hardware counter telemetry collected for a process.
-    On macOS, `instructions`/`cycles` and `pCore*` come from `proc_pid_rusage`
-    (`RUSAGE_INFO_V6`/`V4`) and track the direct child task, whereas `userNs`/`sysNs`
-    include reaped descendants. `pCoreCycles = some 0` on a heterogeneous host
-    is distinct from `none` (non-heterogeneous host or counters unavailable). -/
+    On macOS, {lit}`instructions`/{lit}`cycles` and {lit}`pCore*` come from {lit}`proc_pid_rusage`
+    ({lit}`RUSAGE_INFO_V6`/{lit}`V4`) and track the direct child task, whereas {lit}`userNs`/{lit}`sysNs`
+    include reaped descendants. {lit}`pCoreCycles = some 0` on a heterogeneous host
+    is distinct from {lean}`none` (non-heterogeneous host or counters unavailable). -/
 structure ResourceUsage where
+  /-- User-mode CPU time in nanoseconds (including reaped descendants). -/
   userNs            : Nat := 0
+  /-- Kernel/system-mode CPU time in nanoseconds (including reaped descendants). -/
   sysNs             : Nat := 0
+  /-- Peak resident memory / physical footprint in bytes. -/
   peakMemBytes      : Nat := 0
+  /-- Retired CPU instructions for the child task, when hardware counters are available. -/
   instructions      : Option Nat := none
+  /-- Elapsed CPU cycles for the child task, when hardware counters are available. -/
   cycles            : Option Nat := none
+  /-- Instructions retired on Apple Silicon Performance cores ({lit}`RUSAGE_INFO_V6`). -/
   pCoreInstructions : Option Nat := none
+  /-- Cycles executed on Apple Silicon Performance cores ({lit}`RUSAGE_INFO_V6`). -/
   pCoreCycles       : Option Nat := none
   deriving Repr, BEq, Inhabited
 
@@ -99,30 +120,35 @@ structure ResourceUsage where
 def ResourceUsage.cpuNs (u : ResourceUsage) : Nat :=
   u.userNs + u.sysNs
 
-/-- Instructions per cycle scaled by 100 (e.g. `246` = `2.46 IPC`), when hardware counters are available. -/
+/-- Instructions per cycle scaled by 100 (e.g. {lean}`246` represents 2.46 IPC), when hardware counters are available. -/
 def ResourceUsage.ipcX100 (u : ResourceUsage) : Option Nat :=
   match u.instructions, u.cycles with
   | some inst, some cyc => if inst > 0 && cyc > 0 then some ((inst * 100) / cyc) else none
   | _, _                => none
 
-/-- Percentage of CPU cycles executed on Performance cores in basis points (`0..10000`),
-    populated on heterogeneous Apple Silicon hosts via `RUSAGE_INFO_V6`. -/
+/-- Percentage of CPU cycles executed on Performance cores in basis points ({lit}`0..10000`),
+    populated on heterogeneous Apple Silicon hosts via {lit}`RUSAGE_INFO_V6`. -/
 def ResourceUsage.pCoreShareBps (u : ResourceUsage) : Option Nat :=
   match u.pCoreCycles, u.cycles with
   | some pCyc, some cyc => if cyc > 0 then some (min 10000 ((pCyc * 10000) / cyc)) else none
   | _, _                => none
 
-/-- Algebraic termination status of a process, distinguishing signal termination (`SIGHUP = 1`)
-    from spawn failure (`errno`) and normal exits (`0..255`). -/
+/-- Algebraic termination status of a process, distinguishing signal termination ({lit}`SIGHUP = 1`)
+    from spawn failure ({lit}`errno`) and normal exits ({lit}`0..255`). -/
 inductive ExitStatus where
+  /-- Normal process termination with POSIX exit status {name}`code` ({lit}`0..255`). -/
   | exited      (code : UInt8)
+  /-- Process terminated by POSIX signal {name}`signal` (e.g. {lit}`9` for {lit}`SIGKILL`, {lit}`1` for {lit}`SIGHUP`). -/
   | signaled    (signal : UInt8)
+  /-- Process failed to spawn with OS {name}`errno` (e.g. {lit}`ENOENT = 2`, {lit}`EINVAL = 22`). -/
   | spawnFailed (errno : Int)
+  /-- Wait status could not be determined (also the fail-closed {name}`Inhabited.default`). -/
   | unknown
   deriving Repr, BEq
 
 instance : Inhabited ExitStatus := ⟨.unknown⟩
 
+/-- {lean}`true` iff the process exited normally with code {lit}`0`. -/
 def ExitStatus.succeeded : ExitStatus → Bool
   | .exited 0 => true
   | _         => false
@@ -134,60 +160,74 @@ instance : ToString ExitStatus where
     | .spawnFailed e => s!"spawnFailed(errno={e})"
     | .unknown       => "unknown"
 
-/-- Signed exit-code view: `>= 0` for normal exit, `-sig` for signal termination, `-1` for spawn/unknown error. -/
+/-- Signed exit-code view: {lit}`>= 0` for normal exit, {lit}`-sig` for signal termination, {lit}`-1` for spawn/unknown error. -/
 def ExitStatus.toInt : ExitStatus → Int
   | .exited c      => Int.ofNat c.toNat
   | .signaled s    => -(Int.ofNat s.toNat)
   | .spawnFailed _ => -1
   | .unknown       => -1
 
+/-- Extract the normal exit code ({lit}`0..255`), or {name}`Option.none` if signaled, spawn-failed, or unknown. -/
 def ExitStatus.exitCode? : ExitStatus → Option UInt8
   | .exited c => some c
   | _         => none
 
+/-- Extract the terminating POSIX signal number, or {name}`Option.none` if not terminated by a signal. -/
 def ExitStatus.signal? : ExitStatus → Option UInt8
   | .signaled s => some s
   | _           => none
 
+/-- OS {lit}`errno` on {name}`ExitStatus.spawnFailed`, or {lit}`0` otherwise. -/
 def ExitStatus.spawnErrno : ExitStatus → Int
   | .spawnFailed e => e
   | _              => 0
 
 /-- Configuration options for one-shot process execution. -/
 structure ExecOptions where
+  /-- Optional working directory for the child ({name}`Option.none` inherits parent CWD). -/
   cwd          : Option System.FilePath := none
+  /-- Environment variable policy for the child process. -/
   env          : EnvPolicy := .inherit #[]
+  /-- Standard input configuration. -/
   stdin        : Stdin := .null
+  /-- Standard output configuration. -/
   stdout       : StdoutTarget := .capture
+  /-- Standard error configuration. -/
   stderr       : StderrTarget := .capture
-  /-- Optional wall-clock timeout in milliseconds (`none` = wait indefinitely; `some 0` = immediate timeout). -/
+  /-- Optional wall-clock timeout in milliseconds ({name}`Option.none` waits indefinitely; {lean}`some 0` triggers an immediate timeout). -/
   timeoutMs    : Option Nat := none
-  /-- Timeout escalation grace window in milliseconds: `0` sends immediate `SIGKILL` to the process group;
-      `> 0` sends `SIGTERM` first, waits up to `killGraceMs`, then escalates to `SIGKILL`. -/
+  /-- Timeout escalation grace window in milliseconds: {lean}`0` sends immediate {lit}`SIGKILL` to the process group;
+      values above {lean}`0` send {lit}`SIGTERM` first, wait up to {lit}`killGraceMs`, then escalate to {lit}`SIGKILL`. -/
   killGraceMs  : Nat := 0
+  /-- Optional phase-timing control pipe configuration on child fd 3. -/
   phaseTiming  : Option PhaseTimingConfig := none
-  /-- macOS Apple Silicon only: opt-in to promoting parent QoS and launching via `/usr/sbin/taskpolicy -a --`.
-      Caveat: because `/usr/sbin/taskpolicy` is SIP-protected, macOS `dyld` strips `DYLD_*`
-      environment variables when `preferPCores := true`. -/
+  /-- macOS Apple Silicon only: opt-in to promoting parent QoS and launching via {lit}`/usr/sbin/taskpolicy -a --`.
+      Caveat: because {lit}`/usr/sbin/taskpolicy` is SIP-protected, macOS {lit}`dyld` strips {lit}`DYLD_*`
+      environment variables when {lit}`preferPCores := true`. -/
   preferPCores : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- Command specification combining executable, arguments, and `ExecOptions`.
-    Supports both record syntax `{ cmd := "git", args := #["status"], timeoutMs := some 5000 }`
-    and fluent `with*` / `arg` builder pipelines. -/
+/-- Command specification combining executable, arguments, and {name}`ExecOptions`.
+    Supports both record syntax ({lit}`{ cmd := "git", args := #["status"], timeoutMs := some 5000 }`)
+    and fluent {lit}`with*` / {lit}`arg` builder pipelines. -/
 structure Command extends ExecOptions where
+  /-- Executable name (resolved via {lit}`PATH` if it contains no {lit}`/`) or path. -/
   cmd  : String
+  /-- Positional arguments passed as {lit}`argv[1..]`. -/
   args : Array String := #[]
   deriving Repr, BEq, Inhabited
 
+/-- Create a {name}`Command` for executable {name}`cmd` with default {name}`ExecOptions`. -/
 def Command.new (cmd : String) (args : Array String := #[]) : Command :=
   { cmd, args }
 
+/-- Construct a {name}`Command` from a non-empty {name}`argv` array (returns {name}`Option.none` if empty). -/
 def Command.ofArgv (argv : Array String) (opts : ExecOptions := {}) : Option Command :=
   match argv[0]? with
   | none     => none
   | some cmd => some { opts with cmd, args := argv.extract 1 argv.size }
 
+/-- Flatten {name}`c` back into an {lit}`argv` array ({lit}`#[c.cmd] ++ c.args`). -/
 def Command.toArgv (c : Command) : Array String :=
   #[c.cmd] ++ c.args
 
@@ -206,7 +246,7 @@ def Command.withEnvPolicy (c : Command) (p : EnvPolicy) : Command :=
 def Command.clearEnv (c : Command) : Command :=
   { c with env := .clear #[] }
 
-/-- Set environment variable `k = v`, working cleanly on both `EnvPolicy.inherit` and `EnvPolicy.clear`. -/
+/-- Set environment variable {name}`k` to {name}`v`, working cleanly on both {name}`EnvPolicy.inherit` and {name}`EnvPolicy.clear`. -/
 def Command.setEnv (c : Command) (k v : String) : Command :=
   let env' := match c.env with
     | .inherit ovs => .inherit (ovs.push (k, some v))
@@ -217,7 +257,7 @@ def Command.setEnv (c : Command) (k v : String) : Command :=
 def Command.setEnvs (c : Command) (kvs : Array (String × String)) : Command :=
   kvs.foldl (fun acc (k, v) => acc.setEnv k v) c
 
-/-- Unset environment variable `k`, working cleanly on both `EnvPolicy.inherit` and `EnvPolicy.clear`. -/
+/-- Unset environment variable {name}`k`, working cleanly on both {name}`EnvPolicy.inherit` and {name}`EnvPolicy.clear`. -/
 def Command.unsetEnv (c : Command) (k : String) : Command :=
   let env' := match c.env with
     | .inherit ovs => .inherit (ovs.push (k, none))
@@ -268,69 +308,91 @@ def Command.withPreferPCores (c : Command) (enable : Bool := true) : Command :=
   { c with preferPCores := enable }
 
 /-- Complete outcome of a one-shot process execution.
-    Raw captured outputs are stored in `stdoutBytes` / `stderrBytes`; UTF-8 decoded views are
-    available via `stdout`, `stderr`, `stdout?`, `stderr?`, `stdoutTrimmed`, and `stderrTrimmed`. -/
+    Raw captured outputs are stored in {lit}`stdoutBytes` / {lit}`stderrBytes`; UTF-8 decoded views are
+    available via {lit}`stdout`, {lit}`stderr`, {lit}`stdout?`, {lit}`stderr?`, {lit}`stdoutTrimmed`, and {lit}`stderrTrimmed`. -/
 structure ExecResult where
+  /-- Algebraic process termination status. -/
   status          : ExitStatus
+  /-- {lean}`true` if the wall-clock timeout fired (even if the child exited cleanly during {name}`ExecOptions.killGraceMs`). -/
   timedOut        : Bool
+  /-- Monotonic elapsed wall-clock time in nanoseconds. -/
   wallNs          : Nat
+  /-- Optional monotonic startup/steady/teardown breakdown when {lit}`READY\n` was received on fd 3. -/
   phaseTiming     : Option PhaseTiming := none
+  /-- CPU, memory, and hardware counter telemetry collected for the process. -/
   usage           : ResourceUsage := {}
+  /-- {lean}`true` if captured stdout exceeded the configured {name}`StdoutTarget.capture` byte limit. -/
   stdoutTruncated : Bool
+  /-- {lean}`true` if captured stderr exceeded the configured {name}`StderrTarget.capture` byte limit. -/
   stderrTruncated : Bool
+  /-- Raw captured stdout bytes (empty unless {name}`StdoutTarget.capture` was used). -/
   stdoutBytes     : ByteArray
+  /-- Raw captured stderr bytes (empty unless {name}`StderrTarget.capture` was used). -/
   stderrBytes     : ByteArray
   deriving Repr, BEq, Inhabited
 
+/-- {lean}`true` iff the child exited with status {lit}`0` without timing out. -/
 def ExecResult.succeeded (r : ExecResult) : Bool :=
   !r.timedOut && r.status == .exited 0
 
-/-- Signed exit code view (`>= 0` for normal exit, `-sig` for signal termination, `-1` for spawn/unknown error).
-    Prefer `status` or `exitCode?` when distinguishing signals from spawn failures. -/
+/-- Signed exit code view ({lit}`>= 0` for normal exit, {lit}`-sig` for signal termination, {lit}`-1` for spawn/unknown error).
+    Prefer {name}`ExecResult.status` or {lit}`exitCode?` when distinguishing signals from spawn failures. -/
 def ExecResult.exitCode (r : ExecResult) : Int :=
   r.status.toInt
 
-/-- Normal exit code (`0..255`), or `none` if signaled, failed to spawn, or unknown. -/
+/-- Normal exit code ({lit}`0..255`), or {name}`Option.none` if signaled, failed to spawn, or unknown. -/
 def ExecResult.exitCode? (r : ExecResult) : Option UInt8 :=
   r.status.exitCode?
 
+/-- Terminating POSIX signal number, or {name}`Option.none` if not signaled. -/
 def ExecResult.signal? (r : ExecResult) : Option UInt8 :=
   r.status.signal?
 
+/-- OS {lit}`errno` on spawn failure, or {lit}`0` otherwise. -/
 def ExecResult.spawnErrno (r : ExecResult) : Int :=
   r.status.spawnErrno
 
+/-- Lossy UTF-8 view of captured stdout bytes. -/
 def ExecResult.stdout (r : ExecResult) : String :=
   String.fromUTF8Lossy r.stdoutBytes
 
+/-- Lossy UTF-8 view of captured stderr bytes. -/
 def ExecResult.stderr (r : ExecResult) : String :=
   String.fromUTF8Lossy r.stderrBytes
 
+/-- Strict UTF-8 decoding of captured stdout bytes ({name}`Option.none` on invalid UTF-8). -/
 def ExecResult.stdout? (r : ExecResult) : Option String :=
   String.fromUTF8? r.stdoutBytes
 
+/-- Strict UTF-8 decoding of captured stderr bytes ({name}`Option.none` on invalid UTF-8). -/
 def ExecResult.stderr? (r : ExecResult) : Option String :=
   String.fromUTF8? r.stderrBytes
 
+/-- Lossy UTF-8 stdout with leading and trailing ASCII whitespace trimmed. -/
 def ExecResult.stdoutTrimmed (r : ExecResult) : String :=
   r.stdout.trimAscii.toString
 
+/-- Lossy UTF-8 stderr with leading and trailing ASCII whitespace trimmed. -/
 def ExecResult.stderrTrimmed (r : ExecResult) : String :=
   r.stderr.trimAscii.toString
 
-/-- Steady-state wall time when `READY\n` was observed on the phase-timing pipe, else full `wallNs`. -/
+/-- Steady-state wall time when {lit}`READY\n` was observed on the phase-timing pipe, else full {name}`ExecResult.wallNs`. -/
 def ExecResult.effectiveWallNs (r : ExecResult) : Nat :=
   (r.phaseTiming.map (·.steadyNs)).getD r.wallNs
 
+/-- Total user + system CPU time in nanoseconds (delegates to {name}`ResourceUsage.cpuNs`). -/
 def ExecResult.cpuNs (r : ExecResult) : Nat :=
   r.usage.cpuNs
 
+/-- Peak resident memory / physical footprint in bytes (delegates to {name}`ResourceUsage.peakMemBytes`). -/
 def ExecResult.peakMemBytes (r : ExecResult) : Nat :=
   r.usage.peakMemBytes
 
+/-- Instructions per cycle scaled by 100 (delegates to {name}`ResourceUsage.ipcX100`). -/
 def ExecResult.ipcX100 (r : ExecResult) : Option Nat :=
   r.usage.ipcX100
 
+/-- Apple Silicon Performance-core cycle share in basis points (delegates to {name}`ResourceUsage.pCoreShareBps`). -/
 def ExecResult.pCoreShareBps (r : ExecResult) : Option Nat :=
   r.usage.pCoreShareBps
 
@@ -348,13 +410,17 @@ def ExecResult.errSummary (r : ExecResult) : String :=
   let metaStr := s!"exit={r.exitCode}, errno={r.spawnErrno}, timedOut={r.timedOut}"
   if out.isEmpty then s!"({metaStr})" else s!"({metaStr}): {out}"
 
-/-- Structured failure returned by checked execution (`Command.run`, `ExecResult.check`). -/
+/-- Structured failure returned by checked execution ({lit}`Command.run`, {lit}`ExecResult.check`). -/
 inductive ExecError where
+  /-- Child could not be spawned (carries OS {name}`errno` and full {name}`result`). -/
   | spawnFailed (errno : Int) (result : ExecResult)
+  /-- Child exceeded {name}`ExecOptions.timeoutMs` (carries full {name}`result`). -/
   | timedOut    (result : ExecResult)
+  /-- Child terminated without timing out, but not with exit code {lean}`0`. -/
   | nonZeroExit (status : ExitStatus) (result : ExecResult)
   deriving Repr, BEq
 
+/-- Extract the underlying {name}`ExecResult` carried by any {name}`ExecError`. -/
 def ExecError.result : ExecError → ExecResult
   | .spawnFailed _ r => r
   | .timedOut r      => r
@@ -366,6 +432,7 @@ instance : ToString ExecError where
     | .timedOut r      => s!"process timed out {r.errSummary}"
     | .nonZeroExit _ r => s!"process failed {r.errSummary}"
 
+/-- Verify that {name}`r` exited cleanly with status {lit}`0` without timing out, returning a structured {name}`ExecError` otherwise. -/
 def ExecResult.check (r : ExecResult) : Except ExecError ExecResult :=
   match r.status with
   | .spawnFailed e => .error (.spawnFailed e r)

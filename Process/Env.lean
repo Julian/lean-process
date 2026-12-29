@@ -2,19 +2,26 @@ import Std.Data.HashMap
 import Process.Types
 import Process.FS
 
+/-!
+# Environment Validation, Encoding, and {lit}`PATH` Lookup ({lit}`Process.Env`)
+
+Helpers for validating POSIX environment variable keys and values, encoding
+{name}`Process.EnvPolicy` for both the C shim and {name}`IO.Process.SpawnArgs`, and
+locating executables on {lit}`PATH` without dereferencing symlinks.
+-/
 namespace Process.Env
 
-/-- True when `key` is a valid POSIX environment variable name (non-empty, no `=` or NUL). -/
+/-- {lean}`true` when {name}`key` is a valid POSIX environment variable name (non-empty, no {lit}`=` or NUL). -/
 def isValidKey (key : String) : Bool :=
   !key.isEmpty && !key.contains '=' && !key.contains '\x00'
 
-/-- True when `val` is a valid POSIX environment variable value (no NUL). -/
+/-- {lean}`true` when {name}`val` is a valid POSIX environment variable value (no NUL). -/
 def isValidValue (val : String) : Bool :=
   !val.contains '\x00'
 
-/-- Encode an `EnvPolicy` (plus optional phase-timing fd env var set to `"3"`) for `lean_process_exec`.
-    Fails closed with `.error` if any key or value is invalid (empty, contains `=` in key, or NUL).
-    Returns `(encodedEntries, isClear)`. -/
+/-- Encode an {name}`EnvPolicy` (plus optional phase-timing fd env var set to {lean}`"3"`) for {lit}`lean_process_exec`.
+    Fails closed with {name}`Except.error` if any key or value is invalid (empty, contains {lit}`=` in key, or NUL).
+    Returns {lit}`(encodedEntries, isClear)`. -/
 def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
     Except String (Array String × Bool) := do
   if let some ev := timingEnvVar? then
@@ -51,7 +58,7 @@ def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
       | none   => out := out.push k
     return (out, false)
 
-/-- Encode an `EnvPolicy` for `IO.Process.SpawnArgs`, returning `(inheritEnv, envOverrides)`.
+/-- Encode an {name}`EnvPolicy` for {name}`IO.Process.SpawnArgs`, returning {lit}`(inheritEnv, envOverrides)`.
     Fails closed on invalid keys or NUL-containing values. -/
 def encodeForSpawn (policy : EnvPolicy) :
     Except String (Bool × Array (String × Option String)) := do
@@ -90,14 +97,14 @@ private partial def stripLeadingDotSlash (s : String) : String :=
   else
     s
 
-/-- Locate an executable `cmd` in `PATH` (or custom `path?`).
-    - If `cmd` contains `/`, checks `FS.isExecutable` directly without searching `PATH` and returns
-      `some ⟨cmd⟩` as given (preserving relative paths such as `"./tool"`).
-    - Empty `PATH` segments (e.g. `PATH=""` or `":/usr/bin"`) are skipped rather than searched as `.`
-      for security (matching Go's `exec.LookPath`; note that POSIX `execvp` treats empty segments
-      inside a non-empty `PATH` as `.`).
-    - Relative `PATH` entries are resolved against `IO.currentDir` without dereferencing symlinks
-      (preserving virtualenv / multi-call binary names such as `.venv/bin/python`). -/
+/-- Locate an executable {name}`cmd` in {lit}`PATH` (or custom {name}`path?`).
+* If {name}`cmd` contains {lit}`/`, checks {name}`Process.FS.isExecutable` directly without searching {lit}`PATH` and returns
+  {lean}`some (System.FilePath.mk cmd)` as given (preserving relative paths such as {lean}`"./tool"`).
+* Empty {lit}`PATH` segments (e.g. {lit}`PATH=""` or {lit}`":/usr/bin"`) are skipped rather than searched as {lit}`.`
+  for security (matching Go's {lit}`exec.LookPath`; note that POSIX {lit}`execvp` treats empty segments
+  inside a non-empty {lit}`PATH` as {lit}`.`).
+* Relative {lit}`PATH` entries are resolved against {name}`IO.currentDir` without dereferencing symlinks
+  (preserving virtualenv / multi-call binary names such as {lit}`.venv/bin/python`). -/
 def findInPath (cmd : String) (path? : Option String := none) : IO (Option System.FilePath) := do
   if cmd.isEmpty || cmd.contains '\x00' then
     return none

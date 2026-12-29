@@ -3,19 +3,20 @@ import Process
 open Process
 
 /-!
-# `lean-process` Self-Benchmark Driver (`process-bench`)
+# {lit}`process` Self-Benchmark Driver ({lit}`process-bench`)
 
-Deterministic workloads over `lean-process`'s core hot paths for benchmarking and profiling
-with Melpomene (`mel diagnose`, `mel diagnose --scale`, `mel probe`, `mel compare`):
-  - `argv <n>`       : `Process.Argv.join` + `Process.Argv.splitStrict` round-trip over `n` realistic command lines.
-  - `exec-echo <n>`  : `n` one-shot `Process.exec` invocations capturing stdout (C shim spawn/kqueue/rusage path).
-  - `exec-pipe <n>`  : `n` duplex `Stdin.bytes` + custom `EnvPolicy` invocations through `/bin/cat`.
-  - `worker-ipc <n>` : `n` synchronous `writeLine` + `readLine` round-trips against a persistent `/bin/cat` `Worker`.
-  - `atomic-fs <n>`  : `n` exclusive-locked `Process.FS.writeFileAtomic` updates in a temporary directory.
+Deterministic workloads over {lit}`lean-process`'s core hot paths for benchmarking and profiling
+with Melpomene ({lit}`mel diagnose`, {lit}`mel diagnose --scale`, {lit}`mel probe`, {lit}`mel compare`):
 
-When `MEL_TIMING_FD` (or `PROCESS_TIMING_FD`) is set in the environment, `worker-ipc` and
-`atomic-fs` emit `READY\n` after fixture setup/warmup and `DONE\n` before teardown so Melpomene
-and `Process.PhaseTimingConfig` can isolate steady-state latency cleanly.
+* {lit}`argv <n>` — {name}`Process.Argv.join` + {name}`Process.Argv.splitStrict` round-trip over {lit}`n` realistic command lines.
+* {lit}`exec-echo <n>` — {lit}`n` one-shot {name}`Process.exec` invocations capturing stdout (C shim spawn/kqueue/rusage path).
+* {lit}`exec-pipe <n>` — {lit}`n` duplex {name}`Process.Stdin.bytes` + custom {name}`Process.EnvPolicy` invocations through {lit}`/bin/cat`.
+* {lit}`worker-ipc <n>` — {lit}`n` synchronous {name}`Process.Worker.Handle.writeLine` + {name}`Process.Worker.Handle.readLine` round-trips against a persistent {lit}`/bin/cat` worker.
+* {lit}`atomic-fs <n>` — {lit}`n` exclusive-locked {name}`Process.FS.writeFileAtomic` updates in a temporary directory.
+
+When {lit}`MEL_TIMING_FD` (or {lit}`PROCESS_TIMING_FD`) is set in the environment, {lit}`worker-ipc` and
+{lit}`atomic-fs` emit {lit}`READY\n` after fixture setup/warmup and {lit}`DONE\n` before teardown so Melpomene
+and {name}`Process.PhaseTimingConfig` can isolate steady-state latency cleanly.
 -/
 
 private def openTimingHandle? : IO (Option IO.FS.Handle) := do

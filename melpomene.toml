@@ -1,5 +1,5 @@
 build_cmd = "lake build process-bench"
-owned_prefixes = ["lp_lean_x2dprocess_", "lean_process_"]
+owned_prefixes = ["lp_process_", "lean_process_"]
 
 [objectives]
 rope_percent = 1.0

@@ -1,6 +1,12 @@
+/-!
+# Advisory File Locking ({lit}`Process.Lock`)
+
+Cross-process blocking and non-blocking shared/exclusive {lit}`flock` advisory locks
+with symlink/non-regular refusal, RAII {name}`MonadFinally` brackets, and idempotent release.
+-/
 namespace Process.Lock
 
-/-- Held advisory `flock` lock guard. Call `Guard.release` to unlock and drop the underlying
+/-- Held advisory {lit}`flock` lock guard. Call {lit}`Guard.release` to unlock and drop the underlying
     file handle immediately (idempotent). -/
 structure Guard where private mk ::
   private handleRef : IO.Ref (Option IO.FS.Handle)
@@ -75,23 +81,23 @@ private def tryAcquireAux (path : System.FilePath) (exclusive : Bool) :
     let ref ← IO.mkRef (some h)
     return .ok (some { handleRef := ref })
 
-/-- Acquire a blocking exclusive `flock(LOCK_EX)` on `path`. Call `Guard.release` when done. -/
+/-- Acquire a blocking exclusive {lit}`flock(LOCK_EX)` on {name}`path`. Call {name}`Guard.release` when done. -/
 def acquireExclusive (path : System.FilePath) : IO (Except String Guard) :=
   acquireAux path true
 
-/-- Try to acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on `path`. -/
+/-- Try to acquire a non-blocking exclusive {lit}`flock(LOCK_EX | LOCK_NB)` on {name}`path`. -/
 def tryAcquireExclusive (path : System.FilePath) : IO (Except String (Option Guard)) :=
   tryAcquireAux path true
 
-/-- Acquire a blocking shared `flock(LOCK_SH)` on `path`. Call `Guard.release` when done. -/
+/-- Acquire a blocking shared {lit}`flock(LOCK_SH)` on {name}`path`. Call {name}`Guard.release` when done. -/
 def acquireShared (path : System.FilePath) : IO (Except String Guard) :=
   acquireAux path false
 
-/-- Try to acquire a non-blocking shared `flock(LOCK_SH | LOCK_NB)` on `path`. -/
+/-- Try to acquire a non-blocking shared {lit}`flock(LOCK_SH | LOCK_NB)` on {name}`path`. -/
 def tryAcquireShared (path : System.FilePath) : IO (Except String (Option Guard)) :=
   tryAcquireAux path false
 
-/-- Run `k` while holding an exclusive `flock(LOCK_EX)` on `path`, always releasing in `finally`. -/
+/-- Run {name}`k` while holding an exclusive {lit}`flock(LOCK_EX)` on {name}`path`, always releasing in {lit}`finally`. -/
 def withExclusive [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (path : System.FilePath) (k : m α) : m (Except String α) := do
   let g ← match ← (liftM (m := IO) (acquireExclusive path)) with
@@ -102,8 +108,8 @@ def withExclusive [Monad m] [MonadFinally m] [MonadLiftT IO m]
   finally
     liftM (m := IO) (g.release : IO Unit)
 
-/-- Try to acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on `path`.
-    Returns `.ok none` immediately if contended, or `.ok (some result)` after running `k`. -/
+/-- Try to acquire a non-blocking exclusive {lit}`flock(LOCK_EX | LOCK_NB)` on {name}`path`.
+    Returns {lit}`.ok none` immediately if contended, or {lit}`.ok (some result)` after running {name}`k`. -/
 def tryWithExclusive [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (path : System.FilePath) (k : m α) : m (Except String (Option α)) := do
   match ← (liftM (m := IO) (tryAcquireExclusive path)) with
@@ -115,7 +121,7 @@ def tryWithExclusive [Monad m] [MonadFinally m] [MonadLiftT IO m]
     finally
       liftM (m := IO) (g.release : IO Unit)
 
-/-- Run `k` while holding a shared `flock(LOCK_SH)` on `path`, always releasing in `finally`. -/
+/-- Run {name}`k` while holding a shared {lit}`flock(LOCK_SH)` on {name}`path`, always releasing in {lit}`finally`. -/
 def withShared [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (path : System.FilePath) (k : m α) : m (Except String α) := do
   let g ← match ← (liftM (m := IO) (acquireShared path)) with
@@ -126,8 +132,8 @@ def withShared [Monad m] [MonadFinally m] [MonadLiftT IO m]
   finally
     liftM (m := IO) (g.release : IO Unit)
 
-/-- Try to acquire a non-blocking shared `flock(LOCK_SH | LOCK_NB)` on `path`.
-    Returns `.ok none` immediately if an exclusive lock is held, or `.ok (some result)` after running `k`. -/
+/-- Try to acquire a non-blocking shared {lit}`flock(LOCK_SH | LOCK_NB)` on {name}`path`.
+    Returns {lit}`.ok none` immediately if an exclusive lock is held, or {lit}`.ok (some result)` after running {name}`k`. -/
 def tryWithShared [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (path : System.FilePath) (k : m α) : m (Except String (Option α)) := do
   match ← (liftM (m := IO) (tryAcquireShared path)) with

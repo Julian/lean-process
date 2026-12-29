@@ -1,3 +1,9 @@
+/-!
+# POSIX Shell Argv Splitting and Quoting ({lit}`Process.Argv`)
+
+POSIX shell-compatible splitting ({lit}`split`, {lit}`splitStrict`), quoting ({lit}`quote`), and
+joining ({lit}`join`) utilities modeled after Python's {lit}`shlex`.
+-/
 namespace Process.Argv
 
 private def isWs (c : Char) : Bool :=
@@ -63,13 +69,13 @@ private def splitAux (cmdLine : String) : Array String × Option String :=
   (tokens, err?)
 
 /-- Split a command string into argv tokens respecting POSIX single quotes, double quotes
-    (escaping `\"`, `\\`, `\$`, `` \` ``, and `\\\n`), and unquoted backslash escapes
-    (including `\\\n` line continuation).
+    (escaping {lit}`\"`, {lit}`\\`, {lit}`\$`, {lit}`` \` ``, and {lit}`\\\n`), and unquoted backslash escapes
+    (including {lit}`\\\n` line continuation).
     Total: recovers best-effort on unterminated quotes or trailing backslashes. -/
 def split (cmdLine : String) : Array String :=
   (splitAux cmdLine).1
 
-/-- Strict variant of `split` returning `.error` on unterminated quotes or trailing backslash. -/
+/-- Strict variant of {name}`split` returning {name}`Except.error` on unterminated quotes or trailing backslash. -/
 def splitStrict (cmdLine : String) : Except String (Array String) :=
   let (toks, err?) := splitAux cmdLine
   match err? with
@@ -81,8 +87,8 @@ private def isSafeShellChar (c : Char) : Bool :=
   (c.isAlphanum || c == '_' || c == '@' || c == '%' || c == '+' ||
    c == '=' || c == ':' || c == ',' || c == '.' || c == '/' || c == '-')
 
-/-- Quote a single argument for POSIX shells (matches Python `shlex.quote`).
-    For every `xs : Array String`, `splitStrict (join xs) == .ok xs`. -/
+/-- Quote a single argument for POSIX shells (matches Python {lit}`shlex.quote`).
+    For every {lit}`xs : Array String`, {lit}`splitStrict (join xs) == .ok xs`. -/
 def quote (arg : String) : String :=
   if arg.isEmpty then "''"
   else if arg.all isSafeShellChar then arg
@@ -91,7 +97,8 @@ def quote (arg : String) : String :=
     let body := arg.foldl (fun acc c => if c == '\'' then acc ++ "'\"'\"'" else acc.push c) "'"
     body.push '\''
 
-/-- Join argv tokens into a POSIX-shell-safe command string (matches Python `shlex.join`). -/
+/-- Join argv tokens into a POSIX-shell-safe command string (matches Python {lit}`shlex.join`).
+    Round-trips cleanly through {name}`splitStrict`. -/
 def join (argv : Array String) : String :=
   String.intercalate " " (argv.toList.map quote)
 

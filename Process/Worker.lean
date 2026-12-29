@@ -7,13 +7,24 @@ import Process.FS
 import Process.Env
 import Process.Exec
 
+/-!
+# Persistent Line-Framed Worker IPC ({lit}`Process.Worker`)
+
+Session-isolated persistent worker processes with bounded line-framed stdout reading,
+continuous tail stderr draining, wall-clock IPC timeouts, and single-flight idempotent
+shutdown with process-group orphan cleanup.
+-/
 namespace Process.Worker
 
 /-- Outcome of reading a single newline-delimited line from a persistent worker's stdout. -/
 inductive ReadLine where
+  /-- Complete decoded line (trailing {lit}`\r\n` or {lit}`\n` stripped). -/
   | line (text : String)
+  /-- Worker stdout reached EOF or the handle has been closed. -/
   | eof
+  /-- Read timeout expired before a full line became available. -/
   | timedOut
+  /-- Incoming line exceeded {lit}`Options.maxLineBytes` (remainder of that line is discarded). -/
   | lineTooLong
   deriving Repr, BEq
 
@@ -21,41 +32,50 @@ instance : Inhabited ReadLine := ⟨.eof⟩
 
 /-- Configuration options for spawning a persistent bidirectional worker process. -/
 structure Options where
+  /-- Optional working directory for the worker ({name}`Option.none` inherits parent CWD). -/
   cwd            : Option System.FilePath := none
+  /-- Environment variable policy for the worker process. -/
   env            : EnvPolicy := .inherit #[]
-  /-- Maximum raw bytes per stdout line before `\n` (including any trailing `\r`). -/
+  /-- Maximum raw bytes per stdout line before {lit}`\n` (including any trailing {lit}`\r`). -/
   maxLineBytes   : Nat := 4 * 1024 * 1024
+  /-- Maximum trailing stderr bytes retained in memory while continuously draining stderr ({lean}`0` discards all stderr). -/
   maxStderrBytes : Nat := 64 * 1024
-  /-- macOS Apple Silicon only: opt-in to promoting parent QoS and launching via `/usr/sbin/taskpolicy -a --`.
-      Caveat: because `/usr/sbin/taskpolicy` is SIP-protected, macOS `dyld` strips `DYLD_*`
-      environment variables when `preferPCores := true`. -/
+  /-- macOS Apple Silicon only: opt-in to promoting parent QoS and launching via {lit}`/usr/sbin/taskpolicy -a --`.
+      Caveat: because {lit}`/usr/sbin/taskpolicy` is SIP-protected, macOS {lit}`dyld` strips {lit}`DYLD_*`
+      environment variables when {lit}`preferPCores := true`. -/
   preferPCores   : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- Outcome returned when closing a worker process.
-    Note: Lean's `IO.Process.Child.wait` encodes POSIX signal termination as `128 + sig`,
-    which shares the `129..255` range with explicit high exit codes (`rawExitCode` preserves the
-    unmodified value returned by `Child.wait`). -/
+    Note: Lean's {name}`IO.Process.Child.wait` encodes POSIX signal termination as {lit}`128 + sig`,
+    which shares the {lit}`129..255` range with explicit high exit codes ({lit}`rawExitCode` preserves the
+    unmodified value returned by {name}`IO.Process.Child.wait`). -/
 structure CloseResult where
+  /-- Decoded {name}`ExitStatus` derived from {lit}`rawExitCode`. -/
   status      : ExitStatus
+  /-- Unmodified status code returned by {name}`IO.Process.Child.wait`. -/
   rawExitCode : UInt32
+  /-- Bounded trailing bytes captured from the worker's stderr. -/
   stderrBytes : ByteArray
   deriving Repr, BEq, Inhabited
 
+/-- Signed exit-code view (delegates to {name}`ExitStatus.toInt`). -/
 def CloseResult.exitCode (r : CloseResult) : Int :=
   r.status.toInt
 
+/-- Lossy UTF-8 view of the captured trailing stderr bytes. -/
 def CloseResult.stderr (r : CloseResult) : String :=
   String.fromUTF8Lossy r.stderrBytes
 
+/-- {lean}`true` iff the worker exited normally with status {lit}`0`. -/
 def CloseResult.succeeded (r : CloseResult) : Bool :=
   r.status == .exited 0
 
 private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
   (min timeoutMs (UInt64.size - 1)).toUInt64
 
-/-- Wait for `t` to finish within `timeoutMs` (`none` = wait indefinitely, `some 0` = non-blocking poll).
-    Never throws `IO.Error` and always stops the libuv timer on completion. -/
+/-- Wait for {name}`t` to finish within {name}`timeoutMs` ({name}`Option.none` waits indefinitely; {lean}`some 0` performs a non-blocking poll).
+    Never throws {name}`IO.Error` and always stops the libuv timer on completion. -/
 private def waitTaskWithTimeout (t : Task α) (timeoutMs : Option Nat) : BaseIO (Option α) := do
   match timeoutMs with
   | none => return some (← IO.wait t)
@@ -89,9 +109,9 @@ private def decodeChildWaitStatus (code : UInt32) : ExitStatus :=
   else if code < 256 then .exited (UInt8.ofNat code.toNat)
   else .unknown
 
-/-- Resolve `exe` against `cwd` and child `PATH` (honoring `EnvPolicy.clear` and `EnvPolicy.inherit`
-    overrides/unsets). Used both to pre-validate before `/usr/sbin/taskpolicy -a --` (which otherwise
-    exits 66) AND on macOS when `env` modifies or clears `PATH`. -/
+/-- Resolve {name}`exe` against {name}`cwd?` and child {lit}`PATH` (honoring {name}`EnvPolicy.clear` and {name}`EnvPolicy.inherit`
+    overrides/unsets). Used both to pre-validate before {lit}`/usr/sbin/taskpolicy -a --` (which otherwise
+    exits 66) AND to enforce consistent {lit}`PATH` / {name}`cwd?` resolution across platforms. -/
 private def resolveWorkerExec (exe : String) (cwd? : Option System.FilePath) (env : EnvPolicy) :
     IO (Except String String) := do
   let cwdStr := match cwd? with | some d => d.toString | none => ""
@@ -136,8 +156,8 @@ private def resolveWorkerExec (exe : String) (cwd? : Option System.FilePath) (en
       return .ok execPath
   return .error s!"worker exec failed: '{exe}' not found in PATH"
 
-/-- Session-isolated POSIX worker process handle built on `IO.Process.spawn { setsid := true }`,
-    providing optional Apple Silicon P-core QoS / `taskpolicy -a --`, process-group cleanup,
+/-- Session-isolated POSIX worker process handle built on {name}`IO.Process.spawn` with {lit}`setsid := true`,
+    providing optional Apple Silicon P-core QoS / {lit}`taskpolicy -a --`, process-group cleanup,
     continuous bounded tail stderr draining, and parent-enforced wall-clock IPC timeouts. -/
 structure Handle where private mk ::
   private child          : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }
@@ -388,22 +408,22 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
     maxStderrBytes, inTask, outTask, errTask
   }
 
-/-- Live child PID (`0` once closed). -/
+/-- Live child PID ({lit}`0` once closed). -/
 def Handle.pid (w : Handle) : BaseIO UInt32 := do
   if ← w.closedRef.get then return 0
   return w.child.pid
 
-/-- Query live resource telemetry for this worker (`{}` once closed or on non-macOS). -/
+/-- Query live resource telemetry for this worker (empty {name}`ResourceUsage` once closed or on non-macOS). -/
 def Handle.usage (w : Handle) : IO ResourceUsage := do
   let p ← w.pid
   if p == 0 then return {}
   Process.pidUsage p
 
-/-- Write raw `data` to the worker's stdin and flush, returning `false` on EOF/EPIPE/timeout/closed.
-    Note: an empty `ByteArray` is a no-op returning whether the worker write channel is still open
-    and healthy. Passing `timeoutMs := some 0` fails immediately (`false`) without enqueueing or
+/-- Write raw {name}`data` to the worker's stdin and flush, returning {lean}`false` on EOF/EPIPE/timeout/closed.
+    Note: an empty {name}`ByteArray` is a no-op returning whether the worker write channel is still open
+    and healthy. Passing {lean}`some 0` for {name}`timeoutMs` fails immediately ({lean}`false`) without enqueueing or
     poisoning the worker. A positive timeout that expires marks stdin broken so subsequent writes
-    fail fast and `close` escalates immediately to `SIGKILL`. -/
+    fail fast and {lit}`close` escalates immediately to {lit}`SIGKILL`. -/
 def Handle.writeBytes (w : Handle) (data : ByteArray) (timeoutMs : Option Nat := some 30000) : IO Bool := do
   if (← w.closedRef.get) || (← w.writeBrokenRef.get) || (← w.inCh.isClosed) then return false
   if data.isEmpty then return true
@@ -420,11 +440,11 @@ def Handle.writeBytes (w : Handle) (data : ByteArray) (timeoutMs : Option Nat :=
       w.writeBrokenRef.set true
       return false
 
-/-- Write `line` followed by `\n` to the worker's stdin and flush. -/
+/-- Write {name}`line` followed by {lit}`\n` to the worker's stdin and flush. -/
 def Handle.writeLine (w : Handle) (line : String) (timeoutMs : Option Nat := some 30000) : IO Bool :=
   w.writeBytes (line.push '\n').toUTF8 timeoutMs
 
-/-- Read one newline-delimited line from the worker's stdout (`timeoutMs = none` waits indefinitely). -/
+/-- Read one newline-delimited line from the worker's stdout ({name}`Option.none` waits indefinitely; {lean}`some 0` polls without blocking). -/
 def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO ReadLine := do
   if ← w.closedRef.get then
     return .eof
@@ -453,10 +473,10 @@ def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO Re
     try sel.wait catch _ => return .eof
 
 /-- Idempotent, single-flight worker shutdown and reap.
-    Closes stdin (signaling EOF), optionally sends `SIGTERM` to the session when `sendTerm := true`,
-    waits up to `graceMs` before escalating to `SIGKILL` (`graceMs := 0` kills immediately),
+    Closes stdin (signaling EOF), optionally sends {lit}`SIGTERM` to the session when {name}`sendTerm` is {lean}`true`,
+    waits up to {name}`graceMs` before escalating to {lit}`SIGKILL` ({lean}`0` kills immediately),
     sweeps any orphaned grandchildren holding stdout/stderr open, and returns the captured tail stderr.
-    Note: post-`wait` orphan sweeps via `Child.kill` operate on the child's session/process group. -/
+    Note: post-{name}`IO.Process.Child.wait` orphan sweeps via {name}`IO.Process.Child.kill` operate on the child's session/process group. -/
 def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false) : IO CloseResult := do
   let claim ← w.closePromiseMu.atomically do
     match ← get with
@@ -511,15 +531,15 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
   closePromise.resolve res
   return res
 
-/-- Immediately `SIGKILL` and reap the worker without waiting for `graceMs`. -/
+/-- Immediately {lit}`SIGKILL` and reap the worker without waiting for {lit}`graceMs`. -/
 def Handle.abort (w : Handle) : IO CloseResult :=
   w.close (graceMs := 0)
 
 /-- Scoped RAII bracket around a worker handle, polymorphic over any monad supporting
-    `MonadFinally` and `MonadLiftT IO`.
-    Calls `w.close graceMs sendTerm` on normal return (idempotent if `k` already called `w.close`
-    to inspect `CloseResult`) and calls `w.abort` on uncaught exception so unwinding never stalls
-    waiting for a wedged worker. -/
+    {name}`MonadFinally` and {name}`MonadLiftT` {name}`IO`.
+    Calls {name}`Handle.close` with {name}`graceMs` and {name}`sendTerm` on normal return (idempotent if
+    {name}`k` already called {name}`Handle.close` to inspect {name}`CloseResult`) and calls {name}`Handle.abort`
+    on uncaught exception so unwinding never stalls waiting for a wedged worker. -/
 def withWorker [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (argv : Array String) (k : Handle → m α)
     (opts : Options := {}) (graceMs : Nat := 2000) (sendTerm : Bool := false) :
