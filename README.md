@@ -1,35 +1,6 @@
 # lean-process
 
-Session-isolated POSIX process execution, persistent line-framed worker IPC,
-advisory `flock` locking, safe POSIX filesystem helpers, shell-style `argv`
-quoting/splitting, and `PATH`/environment utilities for Lean 4.
-
-Built originally for [Melpomene](https://github.com/Julian/Melpomene) and
-extracted into a standalone, zero-dependency Lean 4 + C99 POSIX library.
-
-## Highlights
-
-- **One-shot process execution (`Process.Exec`, `Process.Types`)**:
-  - Fluent `Command` builder (`Command.new`, `.arg`, `.withCwd`, `.setEnv`, `.unsetEnv`, `.clearEnv`, `.withStdinBytes`, `.withStdout`, `.withStderr`, `.withTimeoutMs`, `.withKillGraceMs`) alongside direct `exec`, `run`, `output`, `outputBytes`, and `status` helpers.
-  - Session isolation (`setsid` / `POSIX_SPAWN_SETSID`) with process-group reaping (`kill(-pid, SIGKILL)`) so orphaned grandchildren cannot leak or hang parent pipes.
-  - Async-signal-safe `posix_spawn` on macOS (`POSIX_SPAWN_CLOEXEC_DEFAULT`, `kqueue` + `EVFILT_PROC`), `pidfd_open` + `poll` on Linux, and `pipe2(O_CLOEXEC)` + `poll` on BSDs.
-  - Algebraic `ExitStatus` (`exited`, `signaled`, `spawnFailed`, `unknown`) with zero `-1` / `SIGHUP` ambiguity, plus raw `ByteArray` capture with lazy lossy/strict UTF-8 decoding and configurable byte caps (`StdoutTarget.capture maxBytes`) that keep draining without inducing `SIGPIPE`.
-  - Wall-clock timeouts (`timeoutMs : Option Nat`) with optional `SIGTERM -> grace -> SIGKILL` escalation (`killGraceMs`).
-  - Full stdio routing: `Stdin` (`null`, `bytes` with deadlock-free duplex I/O, `file`, `inherit`), `StdoutTarget` (`capture`, `file` truncate/append, `discard`, `inherit`), `StderrTarget` (`capture`, `file`, `toStdout` / `2>&1`, `discard`, `inherit`).
-  - Optional monotonic phase-timing control pipe on child fd 3 (`PhaseTimingConfig`, `READY\n` / `DONE\n` protocol).
-  - Resource usage telemetry (`ResourceUsage`: `userNs`, `sysNs`, `peakMemBytes`, plus macOS `proc_pid_rusage` `instructions`, `cycles`, `ipcX100`, and Apple Silicon `pCoreInstructions`, `pCoreCycles`, `pCoreShareBps`, plus opt-in `preferPCores`).
-- **Persistent worker IPC (`Process.Worker`)**:
-  - Session-isolated bidirectional workers with `writeBytes`, `writeLine`, bounded-memory line-framed `readLine` (NUL & non-UTF-8 safe, CRLF-tolerant, immediate `.lineTooLong` recovery), continuous bounded tail `stderr` draining, parent-enforced wall-clock IPC timeouts, single-flight idempotent `close`/`abort`, and monad-polymorphic `withWorker`.
-- **Advisory file locking (`Process.Lock`)**:
-  - Cross-process blocking and non-blocking shared/exclusive `flock` locks (`acquireExclusive`, `tryAcquireExclusive`, `acquireShared`, `tryAcquireShared`, `withExclusive`, `tryWithExclusive`, `withShared`, `tryWithShared`) with idempotent `Guard.release` and non-regular/symlink refusal.
-- **Safe POSIX filesystem utilities (`Process.FS`)**:
-  - `writeFileAtomic` / `writeFileAtomicInDir` (temp file + `hardLink`/`renameIfNew` no-clobber or atomic `rename`, refusing symlinked parents and non-regular targets).
-  - `unlinkSymlinkSafe` (`O_DIRECTORY | O_NOFOLLOW` traversal per path component, opt-in `unlockParents`).
-  - `chmodTreeNoFollow` (`O_PATH | O_NOFOLLOW` on Linux, `AT_SYMLINK_NOFOLLOW` on macOS/BSD).
-  - `isExecutable`, `lstatType?`, and `supportsCowClone` (APFS `VOL_CAP_INT_CLONE` / Linux `FICLONE`).
-- **Argv & environment utilities (`Process.Argv`, `Process.Env`)**:
-  - `Argv.split`, `Argv.splitStrict`, `Argv.quote`, `Argv.join` (POSIX shell quoting with `splitStrict (join xs) == .ok xs` round-trip guarantee).
-  - `Env.isValidKey`, `Env.isValidValue`, `Env.encodeForExec`, `Env.encodeForSpawn`, and symlink-preserving `Env.findInPath`.
+A library for process execution & IPC related functionality for Lean.
 
 ## Installation
 
@@ -181,7 +152,3 @@ mel diagnose --bench worker-ipc --scale
 mel probe --bench argv --reps 2
 mel compare --bench argv --blocks 16
 ```
-
-## License
-
-MIT — see [LICENSE](LICENSE).
