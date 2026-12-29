@@ -2,7 +2,6 @@ import Std.Sync.Channel
 import Std.Sync.Mutex
 import Std.Internal.UV.Timer
 import Process.Types
-import Process.FS
 import Process.Env
 import Process.Exec
 
@@ -43,16 +42,24 @@ structure Options where
       Caveat: because {lit}`/usr/sbin/taskpolicy` is SIP-protected, macOS {lit}`dyld` strips {lit}`DYLD_*`
       environment variables when {lit}`preferPCores := true`. -/
   preferPCores   : Bool := false
+  /-- Optional minimum soft stack limit ({lit}`RLIMIT_STACK`) in bytes for the worker process.
+      Best-effort and raise-only: raises the worker's soft limit up to {lit}`min(bytes, rlim_max)`
+      without ever lowering below the inherited soft limit, and without mutating the parent
+      process's {lit}`RLIMIT_STACK`. Applied before {lit}`execve`, so it works even for macOS
+      executables linked with a custom {lit}`-Wl,-stack_size` (where in-process {lit}`setrlimit`
+      fails with {lit}`EINVAL`). -/
+  minStackBytes  : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- Outcome returned when closing a worker process.
-    Note: Lean's {name}`IO.Process.Child.wait` encodes POSIX signal termination as {lit}`128 + sig`,
-    which shares the {lit}`129..255` range with explicit high exit codes ({lit}`rawExitCode` preserves the
-    unmodified value returned by {name}`IO.Process.Child.wait`). -/
+    {lit}`status` is decoded directly from POSIX {lit}`waitpid(2)` ({lit}`WIFEXITED` / {lit}`WIFSIGNALED`),
+    distinguishing explicit high exit codes ({lit}`129..255`) from signal termination.
+    {lit}`rawExitCode` preserves the shell-style encoding ({lit}`0..255` on normal exit,
+    {lit}`128 + sig` on signal termination). -/
 structure CloseResult where
-  /-- Decoded {name}`ExitStatus` derived from {lit}`rawExitCode`. -/
+  /-- Decoded {name}`ExitStatus` from POSIX {lit}`waitpid(2)`. -/
   status      : ExitStatus
-  /-- Unmodified status code returned by {name}`IO.Process.Child.wait`. -/
+  /-- Shell-style exit code ({lit}`0..255` on normal exit, {lit}`128 + sig` on signal termination). -/
   rawExitCode : UInt32
   /-- Bounded trailing bytes captured from the worker's stderr. -/
   stderrBytes : ByteArray
@@ -70,8 +77,45 @@ def CloseResult.stderr (r : CloseResult) : String :=
 def CloseResult.succeeded (r : CloseResult) : Bool :=
   r.status == .exited 0
 
-private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
-  (min timeoutMs (UInt64.size - 1)).toUInt64
+private def clampUInt64 (n : Nat) : UInt64 :=
+  (min n (UInt64.size - 1)).toUInt64
+
+private opaque WorkerProcPointed : NonemptyType
+private def WorkerProc : Type := WorkerProcPointed.type
+
+@[extern "lean_process_worker_spawn"]
+private opaque workerSpawnRaw
+    (argv : @& Array String)
+    (cwd : @& String)
+    (env : @& Array String)
+    (envClear : UInt8)
+    (preferPCores : UInt8)
+    (minStackBytes : UInt64) : IO WorkerProc
+
+@[extern "lean_process_worker_pid"]
+private opaque workerPidRaw (proc : @& WorkerProc) : BaseIO UInt32
+
+@[extern "lean_process_worker_write"]
+private opaque workerWriteRaw (proc : @& WorkerProc) (data : @& ByteArray) (appendNl : UInt8) : BaseIO Bool
+
+@[extern "lean_process_worker_read"]
+private opaque workerReadRaw (proc : @& WorkerProc) (isStderr : UInt8) (maxBytes : UInt32) : BaseIO ByteArray
+
+@[extern "lean_process_worker_close_fd"]
+private opaque workerCloseFdRaw (proc : @& WorkerProc) (which : UInt8) : BaseIO Unit
+
+@[extern "lean_process_worker_kill"]
+private opaque workerKillRaw (proc : @& WorkerProc) (force : UInt8) : BaseIO Unit
+
+@[extern "lean_process_worker_wait"]
+private opaque workerWaitRaw (proc : @& WorkerProc) : BaseIO UInt64
+
+private def decodeWaitPacked (packed : UInt64) : ExitStatus × UInt32 :=
+  let kind := (packed >>> 32).toNat
+  let val  := (packed &&& 0xffffffff).toNat
+  if kind == 0 then (.exited (UInt8.ofNat val), val.toUInt32)
+  else if kind == 1 then (.signaled (UInt8.ofNat val), (128 + val).toUInt32)
+  else (.unknown, 0)
 
 -- Wait for `t` to finish within `timeoutMs` using a one-shot libuv timer (used for short timeouts
 -- and shutdown paths where we do not want to disturb or rely on the long-lived cached timer).
@@ -84,7 +128,7 @@ private def waitTaskOneShot (t : Task α) (timeoutMs : Option Nat) : BaseIO (Opt
   | some ms =>
     if ← IO.hasFinished t then
       return some t.get
-    let timer ← match ← (Std.Internal.UV.Timer.mk (clampTimeoutMs ms) false).toBaseIO with
+    let timer ← match ← (Std.Internal.UV.Timer.mk (clampUInt64 ms) false).toBaseIO with
       | .ok tm   => pure tm
       | .error _ => return if ← IO.hasFinished t then some t.get else none
     let res ←
@@ -121,63 +165,12 @@ private structure InQueueState where
   head   : Nat := 0
   closed : Bool := false
 
-private def decodeChildWaitStatus (code : UInt32) : ExitStatus :=
-  if code > 128 && code < 256 then .signaled (UInt8.ofNat (code.toNat - 128))
-  else if code < 256 then .exited (UInt8.ofNat code.toNat)
-  else .unknown
-
-/-- Resolve {name}`exe` against {name}`cwd?` and child {lit}`PATH` (honoring {name}`EnvPolicy.clear` and {name}`EnvPolicy.inherit`
-    overrides/unsets). Used both to pre-validate before {lit}`/usr/sbin/taskpolicy -a --` (which otherwise
-    exits 66) AND to enforce consistent {lit}`PATH` / {name}`cwd?` resolution across platforms. -/
-private def resolveWorkerExec (exe : String) (cwd? : Option System.FilePath) (env : EnvPolicy) :
-    IO (Except String String) := do
-  let cwdStr := match cwd? with | some d => d.toString | none => ""
-  if !cwdStr.isEmpty then
-    if cwdStr.contains '\x00' || !(← (System.FilePath.mk cwdStr).isDir) then
-      return .error s!"worker cwd does not exist: '{cwdStr}'"
-  if exe.isEmpty || exe.contains '\x00' then
-    return .error "worker executable is empty or contains NUL"
-  if exe.contains '/' then
-    let target : System.FilePath :=
-      if exe.startsWith "/" || cwdStr.isEmpty then ⟨exe⟩
-      else System.FilePath.mk cwdStr / exe
-    if !(← Process.FS.isExecutable target) then
-      return .error s!"worker exec failed: '{exe}' not found or not executable"
-    return .ok exe
-  let mut pathVal? : Option String ← match env with
-    | .clear vars =>
-      let mut pv : Option String := none
-      for (k, v) in vars do
-        if k == "PATH" then pv := some v
-      pure pv
-    | .inherit overrides =>
-      let mut pv ← IO.getEnv "PATH"
-      for (k, v?) in overrides do
-        if k == "PATH" then pv := v?
-      pure pv
-  let pathStr := pathVal?.getD "/usr/bin:/bin"
-  if pathStr.isEmpty then
-    return .error s!"worker exec failed: '{exe}' not found in empty PATH"
-  for dir in pathStr.splitOn ":" do
-    let cand : System.FilePath :=
-      if dir.isEmpty then
-        if cwdStr.isEmpty then ⟨s!"./{exe}"⟩ else System.FilePath.mk cwdStr / exe
-      else if dir.startsWith "/" || cwdStr.isEmpty then
-        System.FilePath.mk dir / exe
-      else
-        System.FilePath.mk cwdStr / dir / exe
-    if ← Process.FS.isExecutable cand then
-      let execPath :=
-        if dir.isEmpty then s!"./{exe}"
-        else (System.FilePath.mk dir / exe).toString
-      return .ok execPath
-  return .error s!"worker exec failed: '{exe}' not found in PATH"
-
-/-- Session-isolated POSIX worker process handle built on {name}`IO.Process.spawn` with {lit}`setsid := true`,
-    providing optional Apple Silicon P-core QoS / {lit}`taskpolicy -a --`, process-group cleanup,
+/-- Session-isolated POSIX worker process handle backed by the C99 shim ({lit}`setsid` /
+    {lit}`POSIX_SPAWN_SETSID`), providing pre-exec {lit}`RLIMIT_STACK` boost ({name}`Options.minStackBytes`),
+    optional Apple Silicon P-core QoS / {lit}`taskpolicy -a --`, process-group cleanup,
     continuous bounded tail stderr draining, and parent-enforced wall-clock IPC timeouts. -/
 structure Handle where private mk ::
-  private child          : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }
+  private proc           : WorkerProc
   private closedRef      : IO.Ref Bool
   private writeBrokenRef : IO.Ref Bool
   private closePromiseMu : Std.Mutex (Option (IO.Promise CloseResult))
@@ -223,7 +216,7 @@ private def Handle.getCachedTimer (w : Handle) (deadlineNs remMs : Nat) : BaseIO
     | none => return none
   if reused?.isSome then
     return reused?
-  let tm ← match ← (Std.Internal.UV.Timer.mk (clampTimeoutMs remMs) false).toBaseIO with
+  let tm ← match ← (Std.Internal.UV.Timer.mk (clampUInt64 remMs) false).toBaseIO with
     | .ok tm   => pure tm
     | .error _ => return none
   match ← tm.nextResult.toBaseIO with
@@ -356,78 +349,96 @@ private def updateErrTail (maxBytes : Nat) (prev curr chunk : ByteArray) : ByteA
     else
       (prev, curr')
 
-private partial def readHandleRetry (h : IO.FS.Handle) (n : USize) : IO ByteArray := do
-  try
-    h.read n
-  catch
-    | .interrupted .. => readHandleRetry h n
-    | _ => return ByteArray.empty
+private def findByte (bs : ByteArray) (start : Nat) (target : UInt8) : Option Nat :=
+  let rec go (i : Nat) : Option Nat :=
+    if h : i < bs.size then
+      if bs[i]'h == target then some i
+      else go (i + 1)
+    else none
+  termination_by bs.size - i
+  go start
 
-private partial def drainHandleDiscard (h : IO.FS.Handle) : IO Unit := do
-  let chunk ← readHandleRetry h 4096
+private def appendSlice (dst src : ByteArray) (srcOff len : Nat) : ByteArray :=
+  if len == 0 then dst
+  else if dst.isEmpty then
+    if srcOff == 0 && len == src.size then src else src.extract srcOff (srcOff + len)
+  else
+    src.copySlice srcOff dst dst.size len false
+
+private partial def drainPipeDiscard (proc : WorkerProc) (isStderr : UInt8) : IO Unit := do
+  let chunk ← workerReadRaw proc isStderr 4096
   if !chunk.isEmpty then
-    drainHandleDiscard h
+    drainPipeDiscard proc isStderr
 
-private partial def outReadLoop (stdout : IO.FS.Handle) (closedRef : IO.Ref Bool)
+private def sendOutItem (outCh : Std.CloseableChannel ReadLine) (item : ReadLine) : IO Bool := do
+  if ← outCh.trySend item then
+    return true
+  match ← IO.wait (← outCh.send item) with
+  | .ok ()   => return true
+  | .error _ => return false
+
+private partial def outReadLoop (proc : WorkerProc) (closedRef : IO.Ref Bool)
     (outCh : Std.CloseableChannel ReadLine) (maxLineBytes : Nat)
-    (buf : ByteArray) (overCap : Bool) (counter : Nat) : IO Unit := do
-  let b1 ← readHandleRetry stdout 1
-  if b1.isEmpty then
-    if !overCap && !buf.isEmpty then
+    (buf : ByteArray) (overCap : Bool) : IO Unit := do
+  let chunk ← workerReadRaw proc 0 4096
+  if chunk.isEmpty then
+    if !(← closedRef.get) && !overCap && !buf.isEmpty then
       let lineBytes := trimTrailingCR buf
       let item := ReadLine.line (String.fromUTF8Lossy lineBytes)
-      if !(← outCh.trySend item) then
-        discard <| IO.wait (← outCh.send item)
+      discard <| sendOutItem outCh item
     try outCh.close catch _ => pure ()
     return
-  let byte := b1.get! 0
-  if byte == 0x0a then
-    if ← closedRef.get then
-      drainHandleDiscard stdout
-      return
-    if overCap then
-      outReadLoop stdout closedRef outCh maxLineBytes buf false 0
+  if ← closedRef.get then
+    drainPipeDiscard proc 0
+    return
+  let n := chunk.size
+  let mut pos : Nat := 0
+  let mut curBuf := buf
+  let mut curOver := overCap
+  while pos < n do
+    if curOver then
+      match findByte chunk pos 0x0a with
+      | some nl =>
+        curOver := false
+        pos := nl + 1
+      | none =>
+        pos := n
     else
-      let lineBytes := trimTrailingCR buf
-      let item := ReadLine.line (String.fromUTF8Lossy lineBytes)
-      let sent ←
-        if ← outCh.trySend item then pure true
-        else match ← IO.wait (← outCh.send item) with
-          | .ok ()   => pure true
-          | .error _ => pure false
-      if !sent then
-        drainHandleDiscard stdout
-        return
-      outReadLoop stdout closedRef outCh maxLineBytes (ByteArray.emptyWithCapacity (min 512 maxLineBytes)) false 0
-  else if overCap then
-    let counter' := counter + 1
-    if counter' >= 4096 then
-      if ← closedRef.get then
-        drainHandleDiscard stdout
-        return
-      outReadLoop stdout closedRef outCh maxLineBytes buf true 0
-    else
-      outReadLoop stdout closedRef outCh maxLineBytes buf true counter'
-  else if buf.size >= maxLineBytes then
-    let sent ←
-      if ← outCh.trySend .lineTooLong then pure true
-      else match ← IO.wait (← outCh.send .lineTooLong) with
-        | .ok ()   => pure true
-        | .error _ => pure false
-    if !sent then
-      drainHandleDiscard stdout
-      return
-    outReadLoop stdout closedRef outCh maxLineBytes ByteArray.empty true 0
-  else
-    let buf' := buf.push byte
-    let counter' := counter + 1
-    if counter' >= 4096 then
-      if ← closedRef.get then
-        drainHandleDiscard stdout
-        return
-      outReadLoop stdout closedRef outCh maxLineBytes buf' false 0
-    else
-      outReadLoop stdout closedRef outCh maxLineBytes buf' false counter'
+      match findByte chunk pos 0x0a with
+      | some nl =>
+        if ← closedRef.get then
+          drainPipeDiscard proc 0
+          return
+        let segLen := nl - pos
+        if curBuf.size + segLen > maxLineBytes then
+          curBuf := ByteArray.empty
+          if !(← sendOutItem outCh .lineTooLong) then
+            drainPipeDiscard proc 0
+            return
+        else
+          let prevBuf := curBuf
+          curBuf := ByteArray.empty
+          let rawLine := appendSlice prevBuf chunk pos segLen
+          let lineBytes := trimTrailingCR rawLine
+          let item := ReadLine.line (String.fromUTF8Lossy lineBytes)
+          if !(← sendOutItem outCh item) then
+            drainPipeDiscard proc 0
+            return
+        pos := nl + 1
+      | none =>
+        let segLen := n - pos
+        if curBuf.size + segLen > maxLineBytes then
+          curBuf := ByteArray.empty
+          curOver := true
+          if !(← sendOutItem outCh .lineTooLong) then
+            drainPipeDiscard proc 0
+            return
+        else
+          let prevBuf := curBuf
+          curBuf := ByteArray.empty
+          curBuf := appendSlice prevBuf chunk pos segLen
+        pos := n
+  outReadLoop proc closedRef outCh maxLineBytes curBuf curOver
 
 /-- Spawn a persistent session-isolated worker process with line-framed stdout and bounded tail stderr. -/
 def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handle) := do
@@ -436,52 +447,24 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   for tok in argv do
     if tok.contains '\x00' then
       return .error "worker argv cannot contain NUL"
-  if let some d := opts.cwd then
-    if d.toString.isEmpty then
-      return .error "worker cwd cannot be empty"
-  let (inheritEnv, spawnEnv) ← match Process.Env.encodeForSpawn opts.env with
+  let cwdStr ← match opts.cwd with
+    | none   => pure ""
+    | some d =>
+      let ds := d.toString
+      if ds.isEmpty then
+        return .error "worker cwd cannot be empty"
+      if ds.contains '\x00' then
+        return .error "worker cwd cannot contain NUL"
+      pure ds
+  let (encodedEnv, isClear) ← match Process.Env.encodeForExec opts.env none with
     | .ok x    => pure x
     | .error e => return .error e
-  let hetero ← if opts.preferPCores then Process.promoteToPCores else Process.hasHeterogeneousCores
-  let useTp ←
-    if opts.preferPCores && hetero && argv[0]! != "/usr/sbin/taskpolicy" then
-      Process.FS.isExecutable ⟨"/usr/sbin/taskpolicy"⟩
-    else pure false
-  let mut spawnExe := argv[0]!
-  let pathTouched := match opts.env with
-    | .clear _          => true
-    | .inherit overrides => overrides.any fun (k, _) => k == "PATH"
-  let emptyInheritedPath ←
-    if pathTouched then pure false
-    else pure ((← IO.getEnv "PATH") == some "")
-  if useTp || (!spawnExe.contains '/' && (pathTouched || opts.cwd.isSome || emptyInheritedPath)) then
-    match ← resolveWorkerExec spawnExe opts.cwd opts.env with
-    | .error e => return .error e
-    | .ok resolved =>
-      if !useTp then
-        spawnExe := resolved
-  else if let some d := opts.cwd then
-    let ds := d.toString
-    if ds.contains '\x00' || !(← d.isDir) then
-      return .error s!"worker cwd does not exist: '{ds}'"
-  let (cmd, args) :=
-    if useTp then ("/usr/sbin/taskpolicy", #["-a", "--"] ++ argv)
-    else (spawnExe, argv.extract 1 argv.size)
-  let spawnArgs : IO.Process.SpawnArgs := {
-    cmd
-    args
-    cwd := opts.cwd
-    env := spawnEnv
-    inheritEnv
-    setsid := true
-    stdin := .piped
-    stdout := .piped
-    stderr := .piped
-  }
-  let rawChild ← match ← (IO.Process.spawn spawnArgs).toBaseIO with
-    | .ok c    => pure c
+  let envClear : UInt8 := if isClear then 1 else 0
+  let preferPCores : UInt8 := if opts.preferPCores then 1 else 0
+  let minStackBytes : UInt64 := clampUInt64 (opts.minStackBytes.getD 0)
+  let proc ← match ← (workerSpawnRaw argv cwdStr encodedEnv envClear preferPCores minStackBytes).toBaseIO with
+    | .ok p    => pure p
     | .error e => return .error (toString e)
-  let (stdinHandle, child) ← rawChild.takeStdin
   let closedRef ← IO.mkRef false
   let writeBrokenRef ← IO.mkRef false
   let closePromiseMu ← Std.Mutex.new (none : Option (IO.Promise CloseResult))
@@ -495,100 +478,81 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   let maxStderrBytes := opts.maxStderrBytes
 
   let inTask ← IO.asTask (prio := .dedicated) do
-    let h := stdinHandle
-    while true do
-      let next? ← inMu.atomically do
-        inCv.waitUntil inMu.mutex do
+    try
+      while true do
+        let next? ← inMu.atomically do
+          inCv.waitUntil inMu.mutex do
+            let st ← get
+            return st.head < st.queue.size || st.closed
           let st ← get
-          return st.head < st.queue.size || st.closed
-        let st ← get
-        if hIdx : st.head < st.queue.size then
-          let item := st.queue[st.head]
-          let nextHead := st.head + 1
-          if nextHead >= st.queue.size then
-            set ({ st with queue := #[], head := 0 } : InQueueState)
-          else if nextHead >= 16 then
-            set ({ st with queue := st.queue.extract nextHead st.queue.size, head := 0 } : InQueueState)
+          if hIdx : st.head < st.queue.size then
+            let item := st.queue[st.head]
+            let nextHead := st.head + 1
+            if nextHead >= st.queue.size then
+              set ({ st with queue := #[], head := 0 } : InQueueState)
+            else if nextHead >= 16 then
+              set ({ st with queue := st.queue.extract nextHead st.queue.size, head := 0 } : InQueueState)
+            else
+              set ({ st with head := nextHead } : InQueueState)
+            return some item
           else
-            set ({ st with head := nextHead } : InQueueState)
-          return some item
-        else
-          return none
-      match next? with
-      | none => break
-      | some (payload, done) =>
-        let ok ←
-          if ← writeBrokenRef.get then
-            pure false
-          else
-            try
+            return none
+        match next? with
+        | none => break
+        | some (payload, done) =>
+          let ok ←
+            if ← writeBrokenRef.get then
+              pure false
+            else
               match payload with
               | .bytes bs =>
-                if !bs.isEmpty then
-                  h.write bs
-                  h.flush
+                if bs.isEmpty then pure true
+                else workerWriteRaw proc bs 0
               | .line s =>
-                if !s.isEmpty then
-                  h.putStr s
-                h.putStr "\n"
-                h.flush
-              pure true
-            catch _ =>
-              pure false
-        done.resolve ok
-        if !ok then
-          closeInQueue inMu inCv
-          break
+                workerWriteRaw proc s.toUTF8 1
+          done.resolve ok
+          if !ok then
+            closeInQueue inMu inCv
+            break
+    finally
+      workerCloseFdRaw proc 0
 
   let outTask ← IO.asTask (prio := .dedicated) do
-    -- Read via `read 1` (buffered inside libc `FILE*`) so interactive line replies return
-    -- immediately at `\n` without blocking for 4 KiB while handling raw NUL / non-UTF-8 bytes
-    -- and strictly capping per-line memory at `maxLineBytes`.
-    outReadLoop child.stdout closedRef outCh maxLineBytes
-      (ByteArray.emptyWithCapacity (min 512 maxLineBytes)) false 0
+    try
+      -- Direct POSIX `read(fd, buf, 4096)` returns immediately as soon as any bytes arrive
+      -- on the pipe (no 4 KiB libc `fread` buffering stall) while reading bulk frames efficiently.
+      outReadLoop proc closedRef outCh maxLineBytes ByteArray.empty false
+    finally
+      workerCloseFdRaw proc 1
 
   let errTask ← IO.asTask (prio := .dedicated) do
-    if maxStderrBytes == 0 then
-      drainHandleDiscard child.stderr
-      return ByteArray.empty
-    -- Read via `read 1` (buffered inside libc `FILE*`) so small (< 4 KiB) stderr tracebacks
-    -- are delivered immediately instead of blocking inside `fread(..., 4096)` if an orphaned
-    -- grandchild keeps the write end open.
-    let mut localBuf := ByteArray.emptyWithCapacity (min 512 maxStderrBytes)
-    let mut seenBytes : Nat := 0
-    let flushLocal (buf : ByteArray) : IO Unit := do
-      if buf.isEmpty then return
+    try
+      if maxStderrBytes == 0 then
+        drainPipeDiscard proc 1
+        return ByteArray.empty
+      while true do
+        let chunk ← workerReadRaw proc 1 4096
+        if chunk.isEmpty then
+          break
+        errTailMu.atomically do
+          let (prev, curr) ← get
+          set (ByteArray.empty, ByteArray.empty)
+          set (updateErrTail maxStderrBytes prev curr chunk)
       errTailMu.atomically do
         let (prev, curr) ← get
-        set (ByteArray.empty, ByteArray.empty)
-        set (updateErrTail maxStderrBytes prev curr buf)
-    while true do
-      let b1 ← readHandleRetry child.stderr 1
-      if b1.isEmpty then
-        flushLocal localBuf
-        break
-      seenBytes := seenBytes + 1
-      if seenBytes <= 256 then
-        flushLocal b1
-      else
-        let byte := b1.get! 0
-        localBuf := localBuf.push byte
-        if byte == 0x0a || localBuf.size >= 512 then
-          flushLocal localBuf
-          localBuf := ByteArray.emptyWithCapacity (min 512 maxStderrBytes)
-    errTailMu.atomically do
-      let (prev, curr) ← get
-      return combineErrTail maxStderrBytes prev curr
+        return combineErrTail maxStderrBytes prev curr
+    finally
+      workerCloseFdRaw proc 2
 
   return .ok {
-    child, closedRef, writeBrokenRef, closePromiseMu, inMu, inCv, outCh, pendingRecvMu,
+    proc, closedRef, writeBrokenRef, closePromiseMu, inMu, inCv, outCh, pendingRecvMu,
     timerMu, errTailMu, maxStderrBytes, inTask, outTask, errTask
   }
 
 /-- Live child PID ({lit}`0` once closed). -/
 def Handle.pid (w : Handle) : BaseIO UInt32 := do
   if ← w.closedRef.get then return 0
-  return w.child.pid
+  workerPidRaw w.proc
 
 /-- Query live resource telemetry for this worker (empty {name}`ResourceUsage` once closed or on non-macOS). -/
 def Handle.usage (w : Handle) : IO ResourceUsage := do
@@ -671,8 +635,8 @@ def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO Re
 /-- Idempotent, single-flight worker shutdown and reap.
     Closes stdin (signaling EOF), optionally sends {lit}`SIGTERM` to the session when {name}`sendTerm` is {lean}`true`,
     waits up to {name}`graceMs` before escalating to {lit}`SIGKILL` ({lean}`0` kills immediately),
-    sweeps any orphaned grandchildren holding stdout/stderr open, and returns the captured tail stderr.
-    Note: post-{name}`IO.Process.Child.wait` orphan sweeps via {name}`IO.Process.Child.kill` operate on the child's session/process group. -/
+    sweeps any orphaned same-session grandchildren with {lit}`kill(-pid, SIGKILL)` while the worker is still
+    a zombie before reaping, and returns the captured tail stderr. -/
 def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false) : IO CloseResult := do
   let claim ← w.closePromiseMu.atomically do
     match ← get with
@@ -691,32 +655,20 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
   w.pendingRecvMu.atomically do set (none : Option (Task (Option ReadLine)))
   w.stopCachedTimer
   let effectiveGraceMs := if ← w.writeBrokenRef.get then 0 else graceMs
-  let mut killed := false
-  let codeRes ←
+  let packed ←
     if effectiveGraceMs == 0 then
-      try w.child.kill (force := true) catch _ => pure ()
-      killed := true
-      w.child.wait.toBaseIO
+      workerKillRaw w.proc 1
+      workerWaitRaw w.proc
     else
       if sendTerm then
-        try w.child.kill (force := false) catch _ => pure ()
-      let waitTask ← IO.asTask (prio := .dedicated) w.child.wait
+        workerKillRaw w.proc 0
+      let waitTask ← BaseIO.asTask (prio := .dedicated) (workerWaitRaw w.proc)
       match ← waitTaskOneShot waitTask (some effectiveGraceMs) with
-      | some res => pure res
+      | some p => pure p
       | none =>
-        try w.child.kill (force := true) catch _ => pure ()
-        killed := true
+        workerKillRaw w.proc 1
         IO.wait waitTask
-  let (status, rawExitCode) : ExitStatus × UInt32 := match codeRes with
-    | .ok c    => (decodeChildWaitStatus c, c)
-    | .error _ => (.unknown, 0)
-  if !killed then
-    if !(← IO.hasFinished w.errTask) || !(← IO.hasFinished w.outTask) then
-      discard <| waitTaskOneShot w.errTask (some 50)
-      if !(← IO.hasFinished w.outTask) then
-        discard <| waitTaskOneShot w.outTask (some 50)
-      if !(← IO.hasFinished w.errTask) || !(← IO.hasFinished w.outTask) then
-        try w.child.kill (force := true) catch _ => pure ()
+  let (status, rawExitCode) := decodeWaitPacked packed
   let errBytes ← match ← waitTaskOneShot w.errTask (some 200) with
     | some (.ok bs) => pure bs
     | _ =>

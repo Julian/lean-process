@@ -222,8 +222,9 @@ structure ExecOptions where
   /-- Optional minimum soft stack limit ({lit}`RLIMIT_STACK`) in bytes for the child process.
       Best-effort and raise-only: raises the child's soft limit up to {lit}`min(bytes, rlim_max)`
       without ever lowering below the inherited soft limit, and without mutating the parent
-      process's {lit}`RLIMIT_STACK`. (On macOS, executables linked with a custom {lit}`-Wl,-stack_size`
-      keep their fixed stack reservation if XNU rejects raising beyond it.) -/
+      process's {lit}`RLIMIT_STACK`. Applied before {lit}`execve`, so it works even for macOS
+      executables linked with a custom {lit}`-Wl,-stack_size` (where in-process {lit}`setrlimit`
+      fails with {lit}`EINVAL`). -/
   minStackBytes : Option Nat := none
   deriving Repr, BEq, Inhabited
 

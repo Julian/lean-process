@@ -610,13 +610,20 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
        rCpu.usage.pCoreInstructions.isNone && rCpu.usage.pCoreCycles.isNone && rCpu.pCoreShareBps.isNone)
 
 private def testWorker : IO Unit := do
-  -- Nonexistent executable, empty cwd, and invalid env fail immediately (both preferPCores false & true)
+  -- Nonexistent executable, empty/NUL argv/cwd, and invalid env fail immediately (both preferPCores false & true)
   let bad1 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := false }
   let bad2 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := true }
+  let badEmptyArgv ← Worker.spawn #[] {}
+  let badEmptyExe ← Worker.spawn #[""] {}
+  let badNulArgv ← Worker.spawn #["/bin/echo", "a\x00b"] {}
+  let badNulCwd ← Worker.spawn #["true"] { cwd := some ⟨"/tmp\x00"⟩ }
   let badEnv ← Worker.spawn #["true"] { env := .inherit #[("A=B", some "1")] }
   let badEmptyCwd ← Worker.spawn #["true"] { cwd := some ⟨""⟩ }
-  check "Worker.spawn rejects nonexistent executable, empty cwd, and invalid env keys immediately"
-    (bad1.toOption.isNone && bad2.toOption.isNone && badEnv.toOption.isNone && badEmptyCwd.toOption.isNone)
+  check "Worker.spawn rejects nonexistent executable, empty/NUL argv/cwd, and invalid env keys immediately"
+    (bad1.toOption.isNone && bad2.toOption.isNone &&
+     badEmptyArgv.toOption.isNone && badEmptyExe.toOption.isNone &&
+     badNulArgv.toOption.isNone && badNulCwd.toOption.isNone &&
+     badEnv.toOption.isNone && badEmptyCwd.toOption.isNone)
 
   -- withWorker monad polymorphism (StateT Nat IO) + writeBytes(some 0) non-poisoning + empty writeBytes + abort + readLine after close
   let (stRes, stFinal) ← StateT.run (s := (0 : Nat)) (Worker.withWorker #["/bin/cat"] fun w => do
@@ -643,7 +650,7 @@ private def testWorker : IO Unit := do
       let t0 ← IO.monoNanosNow
       let cr ← w.abort
       let el := (← IO.monoNanosNow) - t0
-      pure (cr.status == .signaled 9 && el < 1500000000)
+      pure (cr.status == .signaled 9 && cr.rawExitCode == 137 && el < 1500000000)
     | .error _ => pure false
   check "Worker supports StateT polymorphism, writeBytes(some 0) non-poisoning, empty writeBytes, post-close EOF, and abort"
     (stRes.toOption == some true && stFinal == 1 && abortOk)
@@ -695,7 +702,7 @@ private def testWorker : IO Unit := do
     let cr ← w.close (graceMs := 150) (sendTerm := true)
     let el := (← IO.monoNanosNow) - t0
     check "Worker.close (sendTerm := true) escalates to SIGKILL when child ignores SIGTERM"
-      (rUp == .line "up" && cr.status == .signaled 9 && el < 2000000000)
+      (rUp == .line "up" && cr.status == .signaled 9 && cr.rawExitCode == 137 && el < 2000000000)
   | .error e => throw <| IO.userError s!"worker sendTerm escalation test failed: {e}"
 
   if let some pyBin ← Env.findInPath "python3" then
@@ -780,6 +787,38 @@ private def testWorker : IO Unit := do
          r3 == .line "eof_no_nl" && rEof == .eof && cr.succeeded)
     | .error e => throw <| IO.userError s!"worker framing test failed: {e}"
 
+    -- Chunked framing edge cases: split \r\n across reads, exact maxLineBytes boundaries (incl. split & \r\n), and >4096-byte multi-chunk line
+    match ← Worker.spawn #[pyBin.toString, "-c",
+      "import sys, time\n" ++
+      "w = sys.stdout.buffer.write\nf = sys.stdout.buffer.flush\n" ++
+      "w(b'split\\r'); f(); time.sleep(0.03); w(b'\\n'); f()\n" ++
+      "w(b'0123456789abcdef\\n'); f()\n" ++
+      "w(b'01234567'); f(); time.sleep(0.03); w(b'89abcdef\\n'); f()\n" ++
+      "w(b'0123456789abcde\\r\\n'); f()\n" ++
+      "w(b'0123456789abcdefX\\n'); f()\n"
+    ] { maxLineBytes := 16 } with
+    | .ok w =>
+      let rSplitCrLf ← w.readLine (some 5000)
+      let rExact ← w.readLine (some 5000)
+      let rExactSplit ← w.readLine (some 5000)
+      let rExactCrLf ← w.readLine (some 5000)
+      let rOver1 ← w.readLine (some 5000)
+      let rEof ← w.readLine (some 5000)
+      let cr ← w.close 2000
+      let rLong ← Worker.withWorker #[pyBin.toString, "-c",
+        "import sys\nsys.stdout.write('M' * 12000 + '\\n')\nsys.stdout.flush()\n"
+      ] fun wLong => wLong.readLine (some 5000)
+      let longOk := match rLong with
+        | .ok (.line s) => s.length == 12000 && s.all (· == 'M')
+        | _ => false
+      check "Worker chunked framing handles split CRLF, exact maxLineBytes boundaries, and >4 KiB multi-chunk lines"
+        (rSplitCrLf == .line "split" &&
+         rExact == .line "0123456789abcdef" &&
+         rExactSplit == .line "0123456789abcdef" &&
+         rExactCrLf == .line "0123456789abcde" &&
+         rOver1 == .lineTooLong && rEof == .eof && cr.succeeded && longOk)
+    | .error e => throw <| IO.userError s!"worker chunked framing edge-case test failed: {e}"
+
     -- Pipe-backpressure writeLine timeout marks handle broken so close kills immediately
     match ← Worker.spawn #[pyBin.toString, "-c",
       "import sys, time\nsys.stdout.write('up\\n'); sys.stdout.flush()\ntime.sleep(5)\n"
@@ -792,7 +831,7 @@ private def testWorker : IO Unit := do
       let cr ← w.close 2000
       let el := (← IO.monoNanosNow) - t0
       check "Worker writeLine timeout marks handle broken so close kills promptly without burning graceMs"
-        (wTimedOut && cr.status == .signaled 9 && el < 1000000000)
+        (wTimedOut && cr.status == .signaled 9 && cr.rawExitCode == 137 && el < 1000000000)
     | .error e => throw <| IO.userError s!"worker write-timeout test failed: {e}"
 
     -- Orphaned grandchild holding stderr open is swept on close
@@ -839,6 +878,142 @@ private def testWorker : IO Unit := do
       wEmptyPathMiss.toOption.isNone &&
       wRelExe.toOption == some (.line "worker_path_ok") && wBadCwd.toOption.isNone
     )
+
+  -- Worker distinguishes explicit high exit codes (e.g. 137) from signal termination (SIGKILL = 9)
+  match ← Worker.spawn #["/bin/sh", "-c", "exit 137"] {} with
+  | .ok w =>
+    let _ ← w.readLine (some 5000)
+    let cr ← w.close 2000
+    check "Worker.close distinguishes explicit exit(137) from SIGKILL via waitpid"
+      (cr.status == .exited 137 && cr.rawExitCode == 137 && !cr.succeeded)
+  | .error e => throw <| IO.userError s!"worker high-exit-code test failed: {e}"
+
+  -- Worker.Options.minStackBytes: pre-exec RLIMIT_STACK boost, clamping, never-lowering,
+  -- preferPCores, concurrent isolation, FD isolation, ENOEXEC fallback, and error reporting
+  let req32 : Nat := 32 * 1024 * 1024
+  let wBadStackExe ← Worker.spawn #["/nonexistent_lean_proc_worker_stack_999"]
+    { minStackBytes := some req32 }
+  let wBadStackCwd ← Worker.spawn #["/bin/sh", "-c", "echo ok"]
+    { cwd := some "/nonexistent_lean_proc_worker_cwd_999", minStackBytes := some req32 }
+  check "Worker.spawn with minStackBytes rejects nonexistent exe and cwd cleanly"
+    (wBadStackExe.toOption.isNone && wBadStackCwd.toOption.isNone)
+
+  if let some pyBin ← Env.findInPath "python3" then
+    let pyRlimScript :=
+      "import resource, sys\ns, h = resource.getrlimit(resource.RLIMIT_STACK)\nsys.stdout.write(f'{s} {h}\\n')\nsys.stdout.flush()\n"
+    let parseWorkerRlim (res : Except String Worker.ReadLine) : Option (Int × Int) :=
+      match res with
+      | .ok (.line s) =>
+        match s.trimAscii.toString.splitOn " " with
+        | [sStr, hStr] =>
+          match sStr.toInt?, hStr.toInt? with
+          | some sv, some hv => some (sv, hv)
+          | _, _             => none
+        | _ => none
+      | _ => none
+    let queryWorkerRlim (exe : String) (opts : Worker.Options) : IO (Option (Int × Int)) := do
+      let res ← Worker.withWorker #[exe, "-c", pyRlimScript] (opts := opts) fun w =>
+        w.readLine (some 5000)
+      return parseWorkerRlim res
+    let checkPyStack (exe : String) : IO Bool := do
+      let base? ← queryWorkerRlim exe {}
+      let zero? ← queryWorkerRlim exe { minStackBytes := some 0 }
+      let tiny? ← queryWorkerRlim exe { minStackBytes := some 4096 }
+      let raised32? ← queryWorkerRlim exe { minStackBytes := some req32 }
+      let clamped1G? ← queryWorkerRlim exe { minStackBytes := some (1024 * 1024 * 1024) }
+      let hugeInf? ← queryWorkerRlim exe { minStackBytes := some UInt64.size }
+      let pcore32? ← queryWorkerRlim exe { minStackBytes := some req32, preferPCores := true }
+      let after? ← queryWorkerRlim exe {}
+      let ok := match base?, zero?, tiny?, raised32?, clamped1G?, hugeInf?, pcore32?, after? with
+        | some (bS, bH), some (zS, _), some (tS, _), some (r32S, _), some (c1GS, _), some (hInfS, _), some (p32S, _), some (aS, _) =>
+          let expectedFor (req : Int) : Int :=
+            if bS < 0 then bS
+            else
+              let want := max bS req
+              if bH < 0 then want else min bH want
+          let exp32 := expectedFor (Int.ofNat req32)
+          let exp1G := expectedFor (Int.ofNat (1024 * 1024 * 1024))
+          zS == bS && tS == bS && aS == bS &&
+          (if exp32 < 0 then r32S < 0 else r32S >= exp32) &&
+          (if exp1G < 0 then c1GS < 0 else c1GS >= exp1G) &&
+          (if bH >= 0 then c1GS <= bH && hInfS == bH else hInfS < 0 || hInfS >= exp1G) &&
+          (if exp32 < 0 then p32S < 0 else p32S >= exp32)
+        | _, _, _, _, _, _, _, _ => false
+      if !ok then
+        IO.eprintln s!"[diag worker minStackBytes {exe}] base={repr base?} zero={repr zero?} tiny={repr tiny?} r32={repr raised32?} c1G={repr clamped1G?} hugeInf={repr hugeInf?} p32={repr pcore32?} after={repr after?}"
+      return ok
+
+    let mut stackOk ← checkPyStack pyBin.toString
+    -- On macOS, also exercise framework Python builds (Homebrew / CLT, linked with -Wl,-stack_size)
+    -- when present so pre-exec RLIMIT_STACK raising is verified even if PATH resolves a non-framework Python.
+    if System.Platform.isOSX then
+      for extraPy in #["/opt/homebrew/bin/python3", "/usr/bin/python3"] do
+        if extraPy != pyBin.toString && (← FS.isExecutable ⟨extraPy⟩) then
+          if (← queryWorkerRlim extraPy {}).isSome then
+            if !(← checkPyStack extraPy) then
+              stackOk := false
+    check "Worker.Options.minStackBytes raises RLIMIT_STACK pre-exec, clamps to rlim_max/UInt64.size, survives preferPCores, and isolates parent"
+      stackOk
+
+    -- Concurrent Worker minStackBytes spawns (raised and unraised in parallel) stay isolated
+    let base? ← queryWorkerRlim pyBin.toString {}
+    let mut concTasks : Array (Task (Except IO.Error (Bool × Option (Int × Int)))) := #[]
+    for idx in [0:6] do
+      let wantRaise := idx % 2 == 0
+      let opts : Worker.Options :=
+        if wantRaise then { minStackBytes := some req32 } else {}
+      let t ← IO.asTask (prio := .dedicated) do
+        let r ← queryWorkerRlim pyBin.toString opts
+        return (wantRaise, r)
+      concTasks := concTasks.push t
+    let mut concOk := true
+    for t in concTasks do
+      let (wantRaise, got?) ← IO.ofExcept (← IO.wait t)
+      match base?, got? with
+      | some (bS, bH), some (gS, _) =>
+        let exp32 : Int :=
+          if bS < 0 then bS
+          else
+            let want := max bS (Int.ofNat req32)
+            if bH < 0 then want else min bH want
+        if wantRaise then
+          if !(if exp32 < 0 then gS < 0 else gS >= exp32) then concOk := false
+        else
+          if gS != bS then concOk := false
+      | _, _ => concOk := false
+    check "concurrent Worker minStackBytes spawns stay isolated across threads without deadlocks" concOk
+
+    -- Worker minStackBytes preserves FD isolation (macOS) and ENOEXEC /bin/sh fallback with EnvPolicy.clear + relative PATH
+    IO.FS.withTempDir fun d => do
+      let probeFile := d / "worker_fd_leak_probe.txt"
+      let hLeak ← IO.FS.Handle.mk probeFile .write
+      hLeak.putStr "parent_fd\n"
+      hLeak.flush
+      let fdCheckScript :=
+        "import os, sys\nst_t = os.stat(sys.argv[1])\nleaked = False\nfor fd in range(3, 128):\n    try:\n        st = os.fstat(fd)\n        if st.st_dev == st_t.st_dev and st.st_ino == st_t.st_ino:\n            leaked = True\n    except OSError:\n        pass\nsys.stdout.write(('LEAKED' if leaked else 'CLEAN') + '\\n')\nsys.stdout.flush()\n"
+      let rFdCheck ← Worker.withWorker #[pyBin.toString, "-c", fdCheckScript, probeFile.toString]
+        (opts := { minStackBytes := some req32 }) fun w => w.readLine (some 5000)
+      hLeak.putStr "still_open\n"
+      hLeak.flush
+      let fdIsoOk := match rFdCheck with
+        | .ok (.line s) => !System.Platform.isOSX || s == "CLEAN"
+        | _ => false
+
+      let binDir := d / "ws_bin"
+      IO.FS.createDirAll binDir
+      let noShebang := binDir / "worker_no_shebang"
+      IO.FS.writeFile noShebang "read line\nprintf 'w=%s env=%s home=%s\\n' \"$line\" \"$W_CUSTOM\" \"${HOME-UNSET}\"\n"
+      let _ ← Process.exec "/bin/chmod" #["+x", noShebang.toString] { timeoutMs := some 5000 }
+      let rNoSh ← Worker.withWorker #["worker_no_shebang"]
+        (opts := {
+          cwd := some d
+          env := .clear #[("PATH", "ws_bin:/usr/bin:/bin"), ("W_CUSTOM", "ok99")]
+          minStackBytes := some req32
+        }) fun w => do
+          let _ ← w.writeLine "hello_w" (some 5000)
+          w.readLine (some 5000)
+      check "Worker minStackBytes preserves FD isolation, EnvPolicy.clear, relative PATH, and ENOEXEC /bin/sh fallback"
+        (fdIsoOk && rNoSh.toOption == some (.line "w=hello_w env=ok99 home=UNSET"))
 
 private def testFSAndLock : IO Unit := do
   -- isExecutable & lstatType? (including FIFO non-regular rejection)

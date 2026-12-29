@@ -608,6 +608,31 @@ static int lean_cstr_no_nul(b_lean_obj_arg s, const char **out_ptr, size_t *out_
     return 1;
 }
 
+#if !defined(__APPLE__)
+static void apply_min_stack_limit(uint64_t min_stack_bytes) {
+#if defined(RLIMIT_STACK)
+    if (min_stack_bytes > 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+            rlim_t target = 0;
+            if (compute_stack_raise_target(min_stack_bytes, rl.rlim_cur, rl.rlim_max, &target)) {
+                rl.rlim_cur = target;
+                (void)setrlimit(RLIMIT_STACK, &rl);
+            }
+        }
+    }
+#else
+    (void)min_stack_bytes;
+#endif
+}
+#endif
+
+static pid_t waitpid_retry(pid_t pid, int *status, int options) {
+    pid_t wr;
+    do { wr = waitpid(pid, status, options); } while (wr < 0 && errno == EINTR);
+    return wr;
+}
+
 #if !defined(__APPLE__) || defined(RLIMIT_STACK)
 static void write_errno_and_exit(int fd, int e) {
     if (e == 0) e = EIO;
@@ -615,6 +640,22 @@ static void write_errno_and_exit(int fd, int e) {
     do { r = write(fd, &e, sizeof(e)); } while (r < 0 && errno == EINTR);
     (void)r;
     _exit(127);
+}
+
+static int read_exec_errno(int fd, int *out_err) {
+    int child_err = 0;
+    size_t got = 0;
+    while (got < sizeof(child_err)) {
+        ssize_t r = read(fd, ((char *)&child_err) + got, sizeof(child_err) - got);
+        if (r > 0) got += (size_t)r;
+        else if (r == 0) break;
+        else if (errno != EINTR) break;
+    }
+    if (got == sizeof(child_err)) {
+        *out_err = child_err;
+        return 1;
+    }
+    return 0;
 }
 #endif
 
@@ -645,7 +686,7 @@ static int darwin_resolve_exec(const char *exe, const char *cwd, char **envp, ch
 #else
         int cflags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
 #endif
-        cwd_fd = open(cwd, cflags);
+        do { cwd_fd = open(cwd, cflags); } while (cwd_fd < 0 && errno == EINTR);
         if (cwd_fd < 0) return errno;
     }
     int rc = 0;
@@ -995,22 +1036,14 @@ static int darwin_spawn_child(
 
         close(exec_p[1]);
         int child_err = 0;
-        size_t err_got = 0;
-        while (err_got < sizeof(child_err)) {
-            ssize_t er = read(exec_p[0], ((char *)&child_err) + err_got, sizeof(child_err) - err_got);
-            if (er > 0) err_got += (size_t)er;
-            else if (er == 0) break;
-            else if (errno != EINTR) break;
-        }
+        int had_err = read_exec_errno(exec_p[0], &child_err);
         close(exec_p[0]);
         free(sh_argv);
         free(tp_argv);
         free(resolved_exe);
-        if (err_got == sizeof(child_err)) {
+        if (had_err) {
             int wst = 0;
-            pid_t wr;
-            do { wr = waitpid(cpid, &wst, 0); } while (wr < 0 && errno == EINTR);
-            (void)wr;
+            (void)waitpid_retry(cpid, &wst, 0);
             *out_pid = -1;
             return child_err;
         }
@@ -1175,7 +1208,7 @@ static int check_exited(pid_t pid, child_wait_t *cw) {
     memset(&ru, 0, sizeof(ru));
     do { wr = wait4(pid, &st, WNOHANG, &ru); } while (wr < 0 && errno == EINTR);
 #else
-    do { wr = waitpid(pid, &st, WNOHANG); } while (wr < 0 && errno == EINTR);
+    wr = waitpid_retry(pid, &st, WNOHANG);
 #endif
     if (wr == pid) {
         cw->exited = 1;
@@ -1646,6 +1679,26 @@ static char **build_child_envp(b_lean_obj_arg env_arr, uint8_t env_clear, int *o
     return envp;
 }
 
+static char **build_child_argv(b_lean_obj_arg argv_arr, size_t *out_argc, int *out_err) {
+    *out_err = 0;
+    size_t argc = lean_array_size(argv_arr);
+    if (argc == 0) { *out_err = EINVAL; return NULL; }
+    char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    if (!argv) { *out_err = ENOMEM; return NULL; }
+    for (size_t i = 0; i < argc; i++) {
+        const char *arg = NULL;
+        size_t alen = 0;
+        if (!lean_cstr_no_nul(lean_array_get_core(argv_arr, i), &arg, &alen)) {
+            free(argv);
+            *out_err = EINVAL;
+            return NULL;
+        }
+        argv[i] = (char *)arg;
+    }
+    *out_argc = argc;
+    return argv;
+}
+
 static lean_obj_res mk_spawn_err(int err_code, buf_t *ob, buf_t *eb) {
     int64_t ints[PROC_WIRE_INTS];
     uint64_t nats[PROC_WIRE_NATS];
@@ -1699,9 +1752,6 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     }
     if (prefer_pcores) ensure_darwin_pcores();
 
-    size_t argc = lean_array_size(argv_arr);
-    if (argc == 0) return mk_spawn_err(EINVAL, &ob, &eb);
-
     const char *cwd = NULL, *stdin_path = NULL, *stdout_path = NULL, *stderr_path = NULL;
     size_t cwd_len = 0, stdin_path_len = 0, stdout_path_len = 0, stderr_path_len = 0;
     if (!lean_cstr_no_nul(lean_array_get_core(paths_arr, 0), &cwd, &cwd_len) ||
@@ -1723,17 +1773,10 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         stdin_mode = STDIN_MODE_NULL;
     }
 
-    char **argv = (char **)calloc(argc + 1, sizeof(char *));
-    if (!argv) return mk_spawn_err(ENOMEM, &ob, &eb);
-    for (size_t i = 0; i < argc; i++) {
-        const char *arg = NULL;
-        size_t alen = 0;
-        if (!lean_cstr_no_nul(lean_array_get_core(argv_arr, i), &arg, &alen)) {
-            free(argv);
-            return mk_spawn_err(EINVAL, &ob, &eb);
-        }
-        argv[i] = (char *)arg;
-    }
+    size_t argc = 0;
+    int argv_err = 0;
+    char **argv = build_child_argv(argv_arr, &argc, &argv_err);
+    if (!argv) return mk_spawn_err(argv_err, &ob, &eb);
 
     int env_err = 0;
     char **child_envp = build_child_envp(env_arr, env_clear, &env_err);
@@ -1885,20 +1928,7 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         }
 #endif
 
-#if defined(RLIMIT_STACK)
-        if (min_stack_bytes > 0) {
-            struct rlimit rl;
-            if (getrlimit(RLIMIT_STACK, &rl) == 0) {
-                rlim_t target = 0;
-                if (compute_stack_raise_target(min_stack_bytes, rl.rlim_cur, rl.rlim_max, &target)) {
-                    rl.rlim_cur = target;
-                    (void)setrlimit(RLIMIT_STACK, &rl);
-                }
-            }
-        }
-#else
-        (void)min_stack_bytes;
-#endif
+        apply_min_stack_limit(min_stack_bytes);
 
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
         if (child_envp) PROC_ENVIRON = child_envp;
@@ -2035,16 +2065,8 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
 
     /* Synchronize start_ns with execvp(2): exec_p[1] has FD_CLOEXEC so EOF fires right at execve,
        or sizeof(int) bytes arrive immediately on pre-exec failure. */
-    int child_err = 0;
-    size_t err_got = 0;
-    while (err_got < sizeof(child_err)) {
-        ssize_t er = read(exec_p[0], ((char *)&child_err) + err_got, sizeof(child_err) - err_got);
-        if (er > 0) err_got += (size_t)er;
-        else if (er == 0) break;
-        else if (errno != EINTR) break;
-    }
+    (void)read_exec_errno(exec_p[0], &spawn_err);
     close(exec_p[0]); exec_p[0] = -1;
-    if (err_got == sizeof(child_err)) spawn_err = child_err;
     start_ns = mono_ns();
 #endif
 
@@ -2280,7 +2302,7 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     }
 #else
     if (!cw.reaped && pid > 0) {
-        do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
+        wr = waitpid_retry(pid, &st, 0);
     }
 #endif
     if (spawn_err == 0) {
@@ -2397,4 +2419,347 @@ LEAN_EXPORT lean_obj_res lean_process_pid_rusage(uint32_t pid) {
         lean_array_set_core(arr, (size_t)i, lean_uint64_to_nat(out[i]));
     }
     return lean_io_result_mk_ok(arr);
+}
+
+/* ============================================================================
+   Persistent session-isolated worker process lifecycle (`Process.Worker`)
+   ============================================================================ */
+
+typedef struct {
+    pthread_mutex_t mu;
+    pid_t pid;
+    int stop_kill;      /* set under mu before waitpid so kill/pid never touch a reaped PID */
+    int reaped;         /* set under mu after waitpid completes */
+    int wait_kind;      /* EXIT_KIND_EXITED / EXIT_KIND_SIGNALED / EXIT_KIND_UNKNOWN */
+    uint32_t wait_val;  /* exit code (0..255) or terminating signal number */
+    int fds[3];         /* 0=stdin (inTask), 1=stdout (outTask), 2=stderr (errTask) */
+} worker_proc_t;
+
+static pthread_once_t g_worker_class_once = PTHREAD_ONCE_INIT;
+static lean_external_class *g_worker_class = NULL;
+
+static void worker_proc_finalize(void *data) {
+    worker_proc_t *wp = (worker_proc_t *)data;
+    if (!wp) return;
+    for (int i = 0; i < 3; i++) {
+        if (wp->fds[i] >= 0) { close(wp->fds[i]); wp->fds[i] = -1; }
+    }
+    if (!wp->reaped && wp->pid > 0) {
+        int st = 0;
+        (void)waitpid_retry(wp->pid, &st, WNOHANG);
+    }
+    pthread_mutex_destroy(&wp->mu);
+    free(wp);
+}
+
+static void worker_proc_foreach(void *data, b_lean_obj_arg f) { (void)data; (void)f; }
+static void init_worker_class(void) { g_worker_class = lean_register_external_class(worker_proc_finalize, worker_proc_foreach); }
+
+static int write_all_fd(int fd, const uint8_t *p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else return 0;
+    }
+    return 1;
+}
+
+/* Decode spawn errno via Lean's native IO.Error decoder.
+   Passes non-NULL `fname` only for `ENOENT`/`EINTR` (preserving path context and avoiding
+   NULL-fname asserts on older Lean runtimes) and `NULL` for all other errnos (satisfying
+   `lean_assert(fname == nullptr)` in `decode_uv_error_impl` for `EIO`/`ETXTBSY`/etc.). */
+static lean_obj_res worker_spawn_err(int err, b_lean_obj_arg fname) {
+    int e = (err != 0) ? err : EIO;
+    b_lean_obj_arg fn = (e == ENOENT || e == EINTR) ? fname : NULL;
+    return lean_io_result_mk_error(lean_decode_io_error(e, fn));
+}
+
+/* Spawn a persistent session-isolated worker process with piped stdin/stdout/stderr,
+   optional Apple Silicon P-core `taskpolicy -a --`, and pre-exec `RLIMIT_STACK` boost. */
+LEAN_EXPORT lean_obj_res lean_process_worker_spawn(
+    b_lean_obj_arg argv_arr,
+    b_lean_obj_arg cwd_str,
+    b_lean_obj_arg env_arr,
+    uint8_t env_clear,
+    uint8_t prefer_pcores,
+    uint64_t min_stack_bytes
+) {
+    ensure_sigpipe_ignored();
+    if (prefer_pcores) ensure_darwin_pcores();
+
+    const char *cwd = NULL;
+    size_t cwd_len = 0;
+    if (!lean_cstr_no_nul(cwd_str, &cwd, &cwd_len))
+        return worker_spawn_err(EINVAL, cwd_str);
+    if (cwd_len == 0) cwd = NULL;
+
+    size_t argc = 0;
+    int err = 0;
+    char **argv = build_child_argv(argv_arr, &argc, &err);
+    if (!argv) return worker_spawn_err(err, cwd_str);
+    b_lean_obj_arg exe_obj = lean_array_get_core(argv_arr, 0);
+    if (argv[0][0] == '\0') {
+        free(argv);
+        return worker_spawn_err(EINVAL, exe_obj);
+    }
+
+    char **child_envp = build_child_envp(env_arr, env_clear, &err);
+    if (err != 0) {
+        free(argv);
+        return worker_spawn_err(err, exe_obj);
+    }
+
+    int min_fd = PROC_TIMING_CHILD_FD + 1;
+    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
+#if !defined(__APPLE__)
+    int exec_p[2] = {-1, -1};
+#endif
+    pid_t pid = -1;
+
+    if (make_pipe_cloexec_ge(in_p, min_fd) ||
+        make_pipe_cloexec_ge(out_p, min_fd) ||
+        make_pipe_cloexec_ge(err_p, min_fd)) {
+        err = errno;
+        goto fail;
+    }
+
+#if defined(__APPLE__)
+    uint64_t start_ns = 0;
+    int sp_rc = darwin_spawn_child(
+        argv, argc, cwd, child_envp, prefer_pcores, min_stack_bytes,
+        0, 0, 0,
+        STDIN_MODE_BYTES, &in_p[0],
+        STDOUT_MODE_CAPTURE, &out_p[1],
+        STDERR_MODE_CAPTURE, &err_p[1],
+        NULL, &pid, &start_ns
+    );
+    (void)start_ns;
+    free(argv);       argv = NULL;
+    free(child_envp); child_envp = NULL;
+    close(in_p[0]);   in_p[0] = -1;
+    close(out_p[1]);  out_p[1] = -1;
+    close(err_p[1]);  err_p[1] = -1;
+    if (sp_rc != 0 || pid <= 0) {
+        err = (sp_rc != 0) ? sp_rc : EIO;
+        goto fail;
+    }
+#else
+    if (make_pipe_cloexec_ge(exec_p, min_fd)) { err = errno; goto fail; }
+    pid = fork();
+    if (pid < 0) { err = errno; goto fail; }
+    if (pid == 0) {
+        (void)signal(SIGPIPE, SIG_DFL);
+        if (setsid() < 0) (void)setpgid(0, 0);
+        close(exec_p[0]); close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        apply_min_stack_limit(min_stack_bytes);
+        if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
+        if (child_envp) PROC_ENVIRON = child_envp;
+        int srcs[3] = { in_p[0], out_p[1], err_p[1] };
+        int dsts[3] = { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO };
+        for (int i = 0; i < 3; i++) {
+            int d;
+            do { d = dup2(srcs[i], dsts[i]); } while (d < 0 && errno == EINTR);
+            if (d < 0) write_errno_and_exit(exec_p[1], errno);
+            close(srcs[i]);
+        }
+        if (strchr(argv[0], '/') == NULL && lookup_env_path(PROC_ENVIRON)[0] == '\0')
+            write_errno_and_exit(exec_p[1], ENOENT);
+        execvp(argv[0], argv);
+        write_errno_and_exit(exec_p[1], errno);
+    }
+    free(argv);       argv = NULL;
+    free(child_envp); child_envp = NULL;
+    close(exec_p[1]); exec_p[1] = -1;
+    close(in_p[0]);   in_p[0] = -1;
+    close(out_p[1]);  out_p[1] = -1;
+    close(err_p[1]);  err_p[1] = -1;
+    int child_err = 0;
+    int had_err = read_exec_errno(exec_p[0], &child_err);
+    close(exec_p[0]); exec_p[0] = -1;
+    if (had_err) {
+        int wst = 0;
+        (void)waitpid_retry(pid, &wst, 0);
+        pid = -1;
+        err = child_err;
+        goto fail;
+    }
+#endif
+
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    (void)fcntl(in_p[1], F_SETNOSIGPIPE, 1);
+#endif
+    worker_proc_t *wp = (worker_proc_t *)calloc(1, sizeof(worker_proc_t));
+    if (!wp || pthread_mutex_init(&wp->mu, NULL) != 0) {
+        free(wp);
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        int wst = 0;
+        (void)waitpid_retry(pid, &wst, 0);
+        err = ENOMEM;
+        goto fail;
+    }
+    wp->pid = pid;
+    wp->wait_kind = EXIT_KIND_UNKNOWN;
+    wp->fds[0] = in_p[1];
+    wp->fds[1] = out_p[0];
+    wp->fds[2] = err_p[0];
+    (void)pthread_once(&g_worker_class_once, init_worker_class);
+    return lean_io_result_mk_ok(lean_alloc_external(g_worker_class, wp));
+
+fail:
+    free(argv);
+    free(child_envp);
+    if (in_p[0] >= 0)  close(in_p[0]);
+    if (in_p[1] >= 0)  close(in_p[1]);
+    if (out_p[0] >= 0) close(out_p[0]);
+    if (out_p[1] >= 0) close(out_p[1]);
+    if (err_p[0] >= 0) close(err_p[0]);
+    if (err_p[1] >= 0) close(err_p[1]);
+#if !defined(__APPLE__)
+    if (exec_p[0] >= 0) close(exec_p[0]);
+    if (exec_p[1] >= 0) close(exec_p[1]);
+#endif
+    return worker_spawn_err(err, exe_obj);
+}
+
+LEAN_EXPORT uint32_t lean_process_worker_pid(b_lean_obj_arg wp_obj) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    pthread_mutex_lock(&wp->mu);
+    uint32_t p = (!wp->stop_kill && wp->pid > 0) ? (uint32_t)wp->pid : 0u;
+    pthread_mutex_unlock(&wp->mu);
+    return p;
+}
+
+LEAN_EXPORT uint8_t lean_process_worker_write(b_lean_obj_arg wp_obj, b_lean_obj_arg data, uint8_t append_nl) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    int fd = wp->fds[0];
+    if (fd < 0) return 0;
+    const uint8_t *ptr = lean_sarray_cptr(data);
+    size_t len = lean_sarray_size(data);
+    int ok = 1;
+    if (append_nl && len <= 4096) {
+        uint8_t stack_buf[4097];
+        if (len > 0) memcpy(stack_buf, ptr, len);
+        stack_buf[len] = (uint8_t)'\n';
+        ok = write_all_fd(fd, stack_buf, len + 1);
+    } else {
+        if (len > 0) ok = write_all_fd(fd, ptr, len);
+        if (ok && append_nl) {
+            uint8_t nl = (uint8_t)'\n';
+            ok = write_all_fd(fd, &nl, 1);
+        }
+    }
+    return ok ? 1 : 0;
+}
+
+/* Read up to `max_bytes` from stdout (`is_stderr == 0`, `fds[1]`) or stderr (`is_stderr != 0`, `fds[2]`). */
+LEAN_EXPORT lean_obj_res lean_process_worker_read(b_lean_obj_arg wp_obj, uint8_t is_stderr, uint32_t max_bytes) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    int fd = wp->fds[is_stderr ? 2 : 1];
+    if (fd < 0 || max_bytes == 0) return lean_alloc_sarray(1, 0, 0);
+    size_t cap = (max_bytes > 65536u) ? 65536u : (size_t)max_bytes;
+    char stack_buf[4096];
+    char *buf = (cap <= sizeof(stack_buf)) ? stack_buf : (char *)malloc(cap);
+    if (!buf) return lean_alloc_sarray(1, 0, 0);
+    ssize_t r;
+    do { r = read(fd, buf, cap); } while (r < 0 && errno == EINTR);
+    lean_object *ba = (r > 0) ? mk_byte_array(buf, (size_t)r) : lean_alloc_sarray(1, 0, 0);
+    if (buf != stack_buf) free(buf);
+    return ba;
+}
+
+/* Close one worker pipe fd (`which`: 0=stdin, 1=stdout, 2=stderr) from its sole owning task. */
+LEAN_EXPORT lean_obj_res lean_process_worker_close_fd(b_lean_obj_arg wp_obj, uint8_t which) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    if (which < 3 && wp->fds[which] >= 0) {
+        close(wp->fds[which]);
+        wp->fds[which] = -1;
+    }
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res lean_process_worker_kill(b_lean_obj_arg wp_obj, uint8_t force) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    int sig = force ? SIGKILL : SIGTERM;
+    pthread_mutex_lock(&wp->mu);
+    if (!wp->stop_kill && wp->pid > 0) {
+        (void)kill(-wp->pid, sig);
+        (void)kill(wp->pid, sig);
+    }
+    pthread_mutex_unlock(&wp->mu);
+    return lean_box(0);
+}
+
+/* Wait for exit, sweep same-pgid grandchildren via `kill(-pid, SIGKILL)` while the worker is still
+   a zombie (preventing pgid reuse), then reap. Returns `(wait_kind << 32) | wait_val`. */
+LEAN_EXPORT uint64_t lean_process_worker_wait(b_lean_obj_arg wp_obj) {
+    worker_proc_t *wp = (worker_proc_t *)lean_get_external_data(wp_obj);
+    pthread_mutex_lock(&wp->mu);
+    if (wp->reaped || wp->pid <= 0) {
+        uint64_t packed = ((uint64_t)(uint32_t)wp->wait_kind << 32) | (uint64_t)wp->wait_val;
+        pthread_mutex_unlock(&wp->mu);
+        return packed;
+    }
+    pid_t pid = wp->pid;
+    pthread_mutex_unlock(&wp->mu);
+
+    int st = 0;
+    pid_t wr = -1;
+    int used_waitid = 0;
+#if defined(WEXITED) && defined(WNOWAIT)
+    siginfo_t si;
+    int w;
+    do { memset(&si, 0, sizeof(si)); w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT); }
+    while (w < 0 && errno == EINTR);
+    if (w == 0 && si.si_pid == pid) {
+        used_waitid = 1;
+        pthread_mutex_lock(&wp->mu);
+        if (!wp->stop_kill) { (void)kill(-pid, SIGKILL); wp->stop_kill = 1; }
+        pthread_mutex_unlock(&wp->mu);
+        wr = waitpid_retry(pid, &st, 0);
+    } else if (w < 0 && errno == ECHILD) {
+        used_waitid = 1;
+        pthread_mutex_lock(&wp->mu);
+        wp->stop_kill = 1;
+        pthread_mutex_unlock(&wp->mu);
+    }
+#endif
+    if (!used_waitid) {
+        /* Fallback when `waitid(WNOWAIT)` is unavailable (e.g. OpenBSD or seccomp):
+           poll `waitpid(WNOHANG)` under `wp->mu` so `stop_kill` is latched atomically with
+           reaping and concurrent `kill`/`pid` can never touch a recycled PID. */
+        for (;;) {
+            pthread_mutex_lock(&wp->mu);
+            if (wp->reaped) {
+                uint64_t packed = ((uint64_t)(uint32_t)wp->wait_kind << 32) | (uint64_t)wp->wait_val;
+                pthread_mutex_unlock(&wp->mu);
+                return packed;
+            }
+            wr = waitpid_retry(pid, &st, WNOHANG);
+            if (wr == pid || wr < 0) {
+                wp->stop_kill = 1;
+                pthread_mutex_unlock(&wp->mu);
+                break;
+            }
+            pthread_mutex_unlock(&wp->mu);
+            struct timespec sl = {0, 1000000};
+            nanosleep(&sl, NULL);
+        }
+    }
+
+    int kind = EXIT_KIND_UNKNOWN;
+    uint32_t val = 0;
+    if (wr == pid) {
+        if (WIFEXITED(st)) { kind = EXIT_KIND_EXITED; val = (uint32_t)WEXITSTATUS(st); }
+        else if (WIFSIGNALED(st)) { kind = EXIT_KIND_SIGNALED; val = (uint32_t)WTERMSIG(st); }
+    }
+
+    pthread_mutex_lock(&wp->mu);
+    wp->stop_kill = 1;
+    if (wr == pid || !wp->reaped) { wp->wait_kind = kind; wp->wait_val = val; wp->reaped = 1; }
+    uint64_t packed = ((uint64_t)(uint32_t)wp->wait_kind << 32) | (uint64_t)wp->wait_val;
+    pthread_mutex_unlock(&wp->mu);
+    return packed;
 }
