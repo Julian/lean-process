@@ -26,7 +26,7 @@ Use record syntax on `ExecOptions` / `Command`, or compose fluent `Command` buil
 `ofArgv`, `toArgv`, `arg`, `appendArgs`, `withCwd`, `withEnvPolicy`, `clearEnv`, `setEnv`,
 `setEnvs`, `unsetEnv`, `unsetEnvs`, `withStdin*`, `withStdout`, `withStderr`,
 `withStderrToStdout`, `withInheritStdio`, `withTimeoutMs`, `withNoTimeout`, `withKillGraceMs`,
-`withPhaseTiming`, `withPreferPCores`).
+`withPhaseTiming`, `withPreferPCores`, `withMinStackBytes`).
 
 {docstring Process.EnvPolicy}
 
@@ -55,6 +55,8 @@ Use record syntax on `ExecOptions` / `Command`, or compose fluent `Command` buil
 {docstring Process.Command.unsetEnv}
 
 {docstring Process.Command.withInheritStdio}
+
+{docstring Process.Command.withMinStackBytes}
 
 # Execution Functions
 %%%

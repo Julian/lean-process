@@ -99,6 +99,14 @@ clock so `pt.startupNs + pt.steadyNs + pt.teardownNs == res.wallNs`.
   promotes parent QoS and launches children via `/usr/sbin/taskpolicy -a --` on heterogeneous
   Apple Silicon hosts. Because `/usr/sbin/taskpolicy` is SIP-protected, macOS `dyld` strips
   `DYLD_*` environment variables when `preferPCores := true`.
+- **Hardware counters & `rusage` telemetry**: One-shot executions populate `wait4` OS counters
+  (`minorFaults`, `majorFaults`, `volCtxSwitches`, `involCtxSwitches`) on POSIX platforms with
+  `wait4`, plus CPU `instructions` and `cycles` via `proc_pid_rusage` on macOS and
+  `perf_event_open(2)` on Linux (when permitted by the kernel/PMU, with a one-time host probe so
+  restricted hosts incur zero per-spawn overhead).
+- **Child stack size (`minStackBytes`)**: Best-effort, raise-only `RLIMIT_STACK` boost clamped to
+  `rlim_max` without lowering below the inherited soft limit and without mutating the parent
+  process's `RLIMIT_STACK`.
 - **Relative file redirects**: `Stdin.file`, `StdoutTarget.file`, and `StderrTarget.file` are
   opened in the parent before `chdir(cwd)`, so relative paths resolve against the parent's current
   working directory.

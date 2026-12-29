@@ -31,9 +31,7 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
-#if PROC_HAVE_WAIT4
 #include <sys/resource.h>
-#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -64,12 +62,20 @@ extern char **environ;
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#if defined(SYS_perf_event_open)
+#include <linux/perf_event.h>
+#define PROC_HAVE_LINUX_PERF 1
+#else
+#define PROC_HAVE_LINUX_PERF 0
+#endif
+#else
+#define PROC_HAVE_LINUX_PERF 0
 #endif
 
 #define MAX_CTL_DRAIN_PER_CALL (64u * 1024u)
 #define MAX_IO_DRAIN_PER_CALL  (64u * 1024u)
-#define PROC_WIRE_INTS         8
-#define PROC_WIRE_NATS         11
+#define PROC_WIRE_INTS         9
+#define PROC_WIRE_NATS         15
 #define PROC_TIMING_CHILD_FD   3
 
 enum {
@@ -195,6 +201,133 @@ static int query_darwin_rusage(pid_t pid, darwin_rusage_t *out) {
         return 1;
     }
     return 0;
+}
+#endif
+
+#if defined(RLIMIT_STACK)
+/* Compute the raised RLIMIT_STACK soft limit clamped to [cur, max_lim].
+   Returns 1 and writes `*out_target` if the limit should be raised; returns 0 if
+   no raise is needed (req == 0, already >= req, or already at max_lim). */
+static int compute_stack_raise_target(uint64_t req, rlim_t cur, rlim_t max_lim, rlim_t *out_target) {
+    if (req == 0 || cur == RLIM_INFINITY) return 0;
+    uint64_t cur_u = (cur > 0) ? (uint64_t)cur : 0u;
+    if (req <= cur_u) return 0;
+    uint64_t target_u = req;
+    if (max_lim != RLIM_INFINITY) {
+        uint64_t max_u = (max_lim > 0) ? (uint64_t)max_lim : 0u;
+        if (target_u > max_u) target_u = max_u;
+    } else {
+        uint64_t inf_u = (uint64_t)RLIM_INFINITY;
+        if (target_u >= inf_u) {
+            *out_target = RLIM_INFINITY;
+            return 1;
+        }
+    }
+    if (target_u <= cur_u) return 0;
+    rlim_t target = (rlim_t)target_u;
+    if (!(target > 0) || (uint64_t)target != target_u) {
+        target = max_lim;
+    }
+    if (target == cur) return 0;
+    *out_target = target;
+    return 1;
+}
+#endif
+
+#if PROC_HAVE_LINUX_PERF
+static pthread_once_t g_linux_pmu_once = PTHREAD_ONCE_INIT;
+static int g_linux_pmu_avail = 0;
+static int g_linux_pmu_exclude_hv = 1;
+
+static int linux_perf_open_one(pid_t pid, uint64_t config, int group_fd, int exclude_hv) {
+    struct perf_event_attr pea;
+    memset(&pea, 0, sizeof(pea));
+    pea.type = PERF_TYPE_HARDWARE;
+    pea.size = (uint32_t)sizeof(pea);
+    pea.config = config;
+    pea.disabled = (group_fd < 0) ? 1u : 0u;
+    pea.inherit = 1u;
+    pea.enable_on_exec = (group_fd < 0) ? 1u : 0u;
+    pea.exclude_kernel = 1u;
+    pea.exclude_hv = exclude_hv ? 1u : 0u;
+    pea.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+    unsigned long flags = 0;
+#if defined(PERF_FLAG_FD_CLOEXEC)
+    flags |= PERF_FLAG_FD_CLOEXEC;
+#endif
+    int fd = (int)syscall(SYS_perf_event_open, &pea, pid, -1, group_fd, flags);
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0 && !(fl & FD_CLOEXEC)) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+    return fd;
+}
+
+static int linux_pmu_probe_config(uint64_t config) {
+    int fd = linux_perf_open_one(0, config, -1, 1);
+    if (fd >= 0) {
+        close(fd);
+        g_linux_pmu_avail = 1;
+        g_linux_pmu_exclude_hv = 1;
+        return 1;
+    }
+    if (errno == EINVAL || errno == EOPNOTSUPP) {
+        fd = linux_perf_open_one(0, config, -1, 0);
+        if (fd >= 0) {
+            close(fd);
+            g_linux_pmu_avail = 1;
+            g_linux_pmu_exclude_hv = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void init_linux_pmu(void) {
+    if (linux_pmu_probe_config(PERF_COUNT_HW_CPU_CYCLES)) return;
+    if (errno != EACCES && errno != EPERM && errno != ENOSYS) {
+        (void)linux_pmu_probe_config(PERF_COUNT_HW_INSTRUCTIONS);
+    }
+}
+
+static int linux_pmu_available(void) {
+    (void)pthread_once(&g_linux_pmu_once, init_linux_pmu);
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&g_linux_pmu_avail, __ATOMIC_RELAXED);
+#else
+    return g_linux_pmu_avail;
+#endif
+}
+
+static void linux_pmu_disable(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&g_linux_pmu_avail, 0, __ATOMIC_RELAXED);
+#else
+    g_linux_pmu_avail = 0;
+#endif
+}
+
+static uint64_t read_linux_perf_counter(int fd) {
+    if (fd < 0) return 0;
+    uint64_t vals[3] = {0, 0, 0};
+    ssize_t r;
+    do {
+        r = read(fd, vals, sizeof(vals));
+    } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof(vals)) return 0;
+    uint64_t count   = vals[0];
+    uint64_t enabled = vals[1];
+    uint64_t running = vals[2];
+    if (count == 0 || running == 0) return 0;
+    if (enabled <= running) return count;
+#if defined(__SIZEOF_INT128__)
+    __uint128_t scaled = ((__uint128_t)count * (__uint128_t)enabled) / (__uint128_t)running;
+    return (scaled > (__uint128_t)UINT64_MAX) ? UINT64_MAX : (uint64_t)scaled;
+#else
+    double scaled = (double)count * ((double)enabled / (double)running);
+    if (scaled >= (double)UINT64_MAX) return UINT64_MAX;
+    return (uint64_t)scaled;
+#endif
 }
 #endif
 
@@ -475,7 +608,7 @@ static int lean_cstr_no_nul(b_lean_obj_arg s, const char **out_ptr, size_t *out_
     return 1;
 }
 
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) || defined(RLIMIT_STACK)
 static void write_errno_and_exit(int fd, int e) {
     if (e == 0) e = EIO;
     ssize_t r;
@@ -600,15 +733,56 @@ static void close_stdin_pipe_kq(int kq, int *fd_ptr, int *open_flag) {
     *open_flag = 0;
 }
 
-/* Async-signal-safe macOS process spawn using `posix_spawn` (zero `fork()`, zero post-fork Mach
-   MIG RPCs). When `prefer_pcores` is enabled on heterogeneous Apple Silicon hosts, launches
-   through `/usr/sbin/taskpolicy -a --`. */
+#if defined(RLIMIT_STACK)
+/* Close every open fd >= close_from except keep_fd before execve in the macOS fork child,
+   restoring POSIX_SPAWN_CLOEXEC_DEFAULT FD isolation and preventing multithreaded pipe()/CLOEXEC
+   inheritance races. Uses PROC_PIDLISTFDS (direct XNU syscall, zero heap allocation) with a
+   bounded RLIMIT_NOFILE loop fallback. */
+static void darwin_close_fds_from_except(int close_from, int keep_fd) {
+    struct proc_fdinfo buf[512];
+    pid_t self = getpid();
+    for (int iter = 0; iter < 64; iter++) {
+        int nb = proc_pidinfo(self, PROC_PIDLISTFDS, 0, buf, (int)sizeof(buf));
+        if (nb < 0) goto fallback;
+        int n = nb / (int)sizeof(struct proc_fdinfo);
+        int closed_any = 0;
+        for (int i = 0; i < n; i++) {
+            int fd = buf[i].proc_fd;
+            if (fd >= close_from && fd != keep_fd) {
+                (void)close(fd);
+                closed_any = 1;
+            }
+        }
+        if (nb < (int)sizeof(buf) || !closed_any) return;
+    }
+fallback:;
+    int max_fd = 4096;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0) {
+        if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < 65536) max_fd = (int)rl.rlim_cur;
+        else max_fd = 65536;
+    }
+    for (int fd = close_from; fd < max_fd; fd++) {
+        if (fd != keep_fd) (void)close(fd);
+    }
+}
+#endif
+
+/* macOS process spawn. Uses `posix_spawn` (zero `fork()`, zero post-fork Mach MIG RPCs) whenever
+   the inherited `RLIMIT_STACK` already satisfies `min_stack_bytes`. When `RLIMIT_STACK` must be
+   raised for the child, uses a `fork` + `setrlimit` + `execve` path (pre-resolving `PATH` and
+   building `argv`/`envp` in the parent, invoking only direct syscalls with zero heap allocations
+   or Mach MIG RPCs in the child, and closing stray fds to preserve `POSIX_SPAWN_CLOEXEC_DEFAULT`
+   semantics) so the parent process's `RLIMIT_STACK` is never mutated from any thread. When
+   `prefer_pcores` is enabled on heterogeneous Apple Silicon hosts, launches through
+   `/usr/sbin/taskpolicy -a --`. */
 static int darwin_spawn_child(
     char **argv,
     size_t argc,
     const char *cwd,
     char **envp,
     uint8_t prefer_pcores,
+    uint64_t min_stack_bytes,
     int orig_stdin_open,
     int orig_stdout_open,
     int orig_stderr_open,
@@ -619,7 +793,8 @@ static int darwin_spawn_child(
     uint8_t stderr_mode,
     int *stderr_fd,
     int *timing_fd,
-    pid_t *out_pid
+    pid_t *out_pid,
+    uint64_t *out_start_ns
 ) {
     int use_tp = 0;
 #if defined(RUSAGE_INFO_V6)
@@ -630,11 +805,31 @@ static int darwin_spawn_child(
 #else
     (void)prefer_pcores;
 #endif
+
+    int need_stack_raise = 0;
+#if defined(RLIMIT_STACK)
+    struct rlimit new_rl;
+    memset(&new_rl, 0, sizeof(new_rl));
+    if (min_stack_bytes > 0) {
+        struct rlimit orig_rl;
+        if (getrlimit(RLIMIT_STACK, &orig_rl) == 0) {
+            rlim_t target = 0;
+            if (compute_stack_raise_target(min_stack_bytes, orig_rl.rlim_cur, orig_rl.rlim_max, &target)) {
+                new_rl = orig_rl;
+                new_rl.rlim_cur = target;
+                need_stack_raise = 1;
+            }
+        }
+    }
+#else
+    (void)min_stack_bytes;
+#endif
+
     char *resolved_exe = NULL;
     if (use_tp) {
         int pre_err = darwin_resolve_exec(argv[0], cwd, envp, NULL);
         if (pre_err != 0) return pre_err;
-    } else if ((envp != NULL || cwd != NULL || lookup_env_path(NULL)[0] == '\0') &&
+    } else if ((need_stack_raise || envp != NULL || cwd != NULL || lookup_env_path(NULL)[0] == '\0') &&
                strchr(argv[0], '/') == NULL) {
         int res_err = darwin_resolve_exec(argv[0], cwd, envp, &resolved_exe);
         if (res_err != 0) return res_err;
@@ -650,16 +845,193 @@ static int darwin_spawn_child(
         return e;
     }
 
+    char **use_env = envp ? envp : PROC_ENVIRON;
+    char **tp_argv = NULL;
+    if (use_tp) {
+        tp_argv = (char **)calloc(argc + 4, sizeof(char *));
+        if (!tp_argv) {
+            free(resolved_exe);
+            return ENOMEM;
+        }
+        tp_argv[0] = "/usr/sbin/taskpolicy";
+        tp_argv[1] = "-a";
+        tp_argv[2] = "--";
+        for (size_t i = 0; i < argc; i++) tp_argv[3 + i] = argv[i];
+        tp_argv[3 + argc] = NULL;
+    }
+
+#if defined(RLIMIT_STACK)
+    if (need_stack_raise) {
+        int exec_p[2] = {-1, -1};
+        if (make_pipe_cloexec_ge(exec_p, min_fd)) {
+            int e = errno;
+            free(tp_argv);
+            free(resolved_exe);
+            return e;
+        }
+        const char *exec_path = use_tp ? tp_argv[0] : (resolved_exe ? resolved_exe : argv[0]);
+        char **exec_argv = use_tp ? tp_argv : argv;
+        char **sh_argv = NULL;
+        if (!use_tp) {
+            sh_argv = (char **)calloc(argc + 2, sizeof(char *));
+            if (!sh_argv) {
+                close(exec_p[0]);
+                close(exec_p[1]);
+                free(tp_argv);
+                free(resolved_exe);
+                return ENOMEM;
+            }
+            sh_argv[0] = "/bin/sh";
+            sh_argv[1] = (char *)exec_path;
+            for (size_t i = 1; i < argc; i++) sh_argv[1 + i] = argv[i];
+            sh_argv[1 + argc] = NULL;
+        }
+        int target_in  = (stdin_fd  && *stdin_fd  >= 0) ? *stdin_fd  : -1;
+        int target_out = (stdout_fd && *stdout_fd >= 0) ? *stdout_fd : -1;
+        int target_err = (stderr_fd && *stderr_fd >= 0) ? *stderr_fd : -1;
+        int target_ctl = (timing_fd && *timing_fd >= 0) ? *timing_fd : -1;
+
+        pid_t cpid = fork();
+        if (cpid < 0) {
+            int e = errno;
+            close(exec_p[0]);
+            close(exec_p[1]);
+            free(sh_argv);
+            free(tp_argv);
+            free(resolved_exe);
+            return e;
+        }
+        if (cpid == 0) {
+            (void)signal(SIGPIPE, SIG_DFL);
+            if (setsid() < 0) (void)setpgid(0, 0);
+            close(exec_p[0]);
+            (void)setrlimit(RLIMIT_STACK, &new_rl);
+            if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
+
+            /* Step 1: stdin (fd 0) */
+            if (stdin_mode == STDIN_MODE_NULL) {
+                int dn;
+                do { dn = open("/dev/null", O_RDONLY | O_CLOEXEC); } while (dn < 0 && errno == EINTR);
+                if (dn < 0) write_errno_and_exit(exec_p[1], errno);
+                if (ensure_fd_ge(&dn, min_fd)) write_errno_and_exit(exec_p[1], errno);
+                int d0;
+                do { d0 = dup2(dn, STDIN_FILENO); } while (d0 < 0 && errno == EINTR);
+                if (d0 < 0) write_errno_and_exit(exec_p[1], errno);
+                close(dn);
+            } else if (stdin_mode == STDIN_MODE_BYTES || stdin_mode == STDIN_MODE_FILE) {
+                int d0;
+                do { d0 = dup2(target_in, STDIN_FILENO); } while (d0 < 0 && errno == EINTR);
+                if (d0 < 0) write_errno_and_exit(exec_p[1], errno);
+            } else if (stdin_mode == STDIN_MODE_INHERIT && orig_stdin_open) {
+                int fl = fcntl(STDIN_FILENO, F_GETFD, 0);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) (void)fcntl(STDIN_FILENO, F_SETFD, fl & ~FD_CLOEXEC);
+            }
+
+            /* Step 2: stdout (fd 1) */
+            if (stdout_mode == STDOUT_MODE_CAPTURE || stdout_mode == STDOUT_MODE_FILE_TRUNC ||
+                stdout_mode == STDOUT_MODE_FILE_APPEND) {
+                int d1;
+                do { d1 = dup2(target_out, STDOUT_FILENO); } while (d1 < 0 && errno == EINTR);
+                if (d1 < 0) write_errno_and_exit(exec_p[1], errno);
+            } else if (stdout_mode == STDOUT_MODE_DISCARD) {
+                int dn;
+                do { dn = open("/dev/null", O_WRONLY | O_CLOEXEC); } while (dn < 0 && errno == EINTR);
+                if (dn < 0) write_errno_and_exit(exec_p[1], errno);
+                if (ensure_fd_ge(&dn, min_fd)) write_errno_and_exit(exec_p[1], errno);
+                int d1;
+                do { d1 = dup2(dn, STDOUT_FILENO); } while (d1 < 0 && errno == EINTR);
+                if (d1 < 0) write_errno_and_exit(exec_p[1], errno);
+                close(dn);
+            } else if (stdout_mode == STDOUT_MODE_INHERIT && orig_stdout_open) {
+                int fl = fcntl(STDOUT_FILENO, F_GETFD, 0);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) (void)fcntl(STDOUT_FILENO, F_SETFD, fl & ~FD_CLOEXEC);
+            }
+
+            /* Step 3: stderr (fd 2) — always AFTER stdout */
+            if (stderr_mode == STDERR_MODE_CAPTURE || stderr_mode == STDERR_MODE_FILE_TRUNC ||
+                stderr_mode == STDERR_MODE_FILE_APPEND) {
+                int d2;
+                do { d2 = dup2(target_err, STDERR_FILENO); } while (d2 < 0 && errno == EINTR);
+                if (d2 < 0) write_errno_and_exit(exec_p[1], errno);
+            } else if (stderr_mode == STDERR_MODE_TO_STDOUT) {
+                if (stdout_mode != STDOUT_MODE_INHERIT || orig_stdout_open) {
+                    int d2;
+                    do { d2 = dup2(STDOUT_FILENO, STDERR_FILENO); } while (d2 < 0 && errno == EINTR);
+                    if (d2 < 0) write_errno_and_exit(exec_p[1], errno);
+                } else {
+                    close(STDERR_FILENO);
+                }
+            } else if (stderr_mode == STDERR_MODE_DISCARD) {
+                int dn;
+                do { dn = open("/dev/null", O_WRONLY | O_CLOEXEC); } while (dn < 0 && errno == EINTR);
+                if (dn < 0) write_errno_and_exit(exec_p[1], errno);
+                if (ensure_fd_ge(&dn, min_fd)) write_errno_and_exit(exec_p[1], errno);
+                int d2;
+                do { d2 = dup2(dn, STDERR_FILENO); } while (d2 < 0 && errno == EINTR);
+                if (d2 < 0) write_errno_and_exit(exec_p[1], errno);
+                close(dn);
+            } else if (stderr_mode == STDERR_MODE_INHERIT && orig_stderr_open) {
+                int fl = fcntl(STDERR_FILENO, F_GETFD, 0);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) (void)fcntl(STDERR_FILENO, F_SETFD, fl & ~FD_CLOEXEC);
+            }
+
+            /* Step 4: optional timing control pipe (fd 3) */
+            if (target_ctl >= 0) {
+                int d3;
+                do { d3 = dup2(target_ctl, PROC_TIMING_CHILD_FD); } while (d3 < 0 && errno == EINTR);
+                if (d3 < 0) write_errno_and_exit(exec_p[1], errno);
+            }
+
+            /* Close all stray fds >= close_from except exec_p[1] (parity with POSIX_SPAWN_CLOEXEC_DEFAULT). */
+            int close_from = (target_ctl >= 0) ? (PROC_TIMING_CHILD_FD + 1) : PROC_TIMING_CHILD_FD;
+            darwin_close_fds_from_except(close_from, exec_p[1]);
+
+            execve(exec_path, exec_argv, use_env);
+            if (errno == ENOEXEC && sh_argv != NULL) {
+                execve("/bin/sh", sh_argv, use_env);
+            }
+            write_errno_and_exit(exec_p[1], errno);
+        }
+
+        close(exec_p[1]);
+        int child_err = 0;
+        size_t err_got = 0;
+        while (err_got < sizeof(child_err)) {
+            ssize_t er = read(exec_p[0], ((char *)&child_err) + err_got, sizeof(child_err) - err_got);
+            if (er > 0) err_got += (size_t)er;
+            else if (er == 0) break;
+            else if (errno != EINTR) break;
+        }
+        close(exec_p[0]);
+        free(sh_argv);
+        free(tp_argv);
+        free(resolved_exe);
+        if (err_got == sizeof(child_err)) {
+            int wst = 0;
+            pid_t wr;
+            do { wr = waitpid(cpid, &wst, 0); } while (wr < 0 && errno == EINTR);
+            (void)wr;
+            *out_pid = -1;
+            return child_err;
+        }
+        *out_start_ns = mono_ns();
+        *out_pid = cpid;
+        return 0;
+    }
+#endif
+
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t fa;
     int rc = posix_spawnattr_init(&attr);
     if (rc != 0) {
+        free(tp_argv);
         free(resolved_exe);
         return rc;
     }
     rc = posix_spawn_file_actions_init(&fa);
     if (rc != 0) {
         posix_spawnattr_destroy(&attr);
+        free(tp_argv);
         free(resolved_exe);
         return rc;
     }
@@ -743,22 +1115,15 @@ static int darwin_spawn_child(
             goto done;
     }
 
-    char **use_env = envp ? envp : PROC_ENVIRON;
+    *out_start_ns = mono_ns();
     if (use_tp) {
-        char **tp_argv = (char **)calloc(argc + 4, sizeof(char *));
-        if (!tp_argv) { rc = ENOMEM; goto done; }
-        tp_argv[0] = "/usr/sbin/taskpolicy";
-        tp_argv[1] = "-a";
-        tp_argv[2] = "--";
-        for (size_t i = 0; i < argc; i++) tp_argv[3 + i] = argv[i];
-        tp_argv[3 + argc] = NULL;
         rc = posix_spawn(out_pid, tp_argv[0], &fa, &attr, tp_argv, use_env);
-        free(tp_argv);
     } else {
         rc = posix_spawnp(out_pid, resolved_exe ? resolved_exe : argv[0], &fa, &attr, argv, use_env);
     }
 
 done:
+    free(tp_argv);
     free(resolved_exe);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
@@ -1282,8 +1647,12 @@ static char **build_child_envp(b_lean_obj_arg env_arr, uint8_t env_clear, int *o
 }
 
 static lean_obj_res mk_spawn_err(int err_code, buf_t *ob, buf_t *eb) {
-    int64_t ints[PROC_WIRE_INTS] = {EXIT_KIND_SPAWN_FAILED, (int64_t)err_code, 0, 0, 0, 0, 0, 0};
-    uint64_t nats[PROC_WIRE_NATS] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t ints[PROC_WIRE_INTS];
+    uint64_t nats[PROC_WIRE_NATS];
+    memset(ints, 0, sizeof(ints));
+    memset(nats, 0, sizeof(nats));
+    ints[0] = EXIT_KIND_SPAWN_FAILED;
+    ints[1] = (int64_t)err_code;
     return mk_wire(ints, nats, ob, eb);
 }
 
@@ -1296,14 +1665,19 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     uint64_t timeout_ms,
     uint64_t kill_grace_ms,
     uint64_t max_stdout_bytes,
-    uint64_t max_stderr_bytes
+    uint64_t max_stderr_bytes,
+    uint64_t min_stack_bytes
 ) {
     ensure_sigpipe_ignored();
-    /* ints: exitKind, exitVal, timedOut, outTrunc, errTrunc, sawReady, sawDone, hasPCore */
-    int64_t ints[PROC_WIRE_INTS] = {EXIT_KIND_UNKNOWN, 0, 0, 0, 0, 0, 0, 0};
+    /* ints: exitKind, exitVal, timedOut, outTrunc, errTrunc, sawReady, sawDone, hasPCore, hasRusage */
+    int64_t ints[PROC_WIRE_INTS];
     /* nats: wallNs, userNs, sysNs, peakMemBytes, startupNs, steadyNs, teardownNs,
-             instructions, cycles, pCoreInstructions, pCoreCycles */
-    uint64_t nats[PROC_WIRE_NATS] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+             instructions, cycles, pCoreInstructions, pCoreCycles,
+             minorFaults, majorFaults, volCtxSwitches, involCtxSwitches */
+    uint64_t nats[PROC_WIRE_NATS];
+    memset(ints, 0, sizeof(ints));
+    memset(nats, 0, sizeof(nats));
+    ints[0] = EXIT_KIND_UNKNOWN;
     buf_t ob = {0, 0, 0, clamp_max_bytes(max_stdout_bytes), 0};
     buf_t eb = {0, 0, 0, clamp_max_bytes(max_stderr_bytes), 0};
 
@@ -1381,6 +1755,10 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     int spawn_err = 0;
 #if !defined(__APPLE__)
     int exec_p[2] = {-1, -1};
+#if PROC_HAVE_LINUX_PERF
+    int go_p[2] = {-1, -1};
+    int cyc_fd = -1, inst_fd = -1;
+#endif
     if (make_pipe_cloexec_ge(exec_p, min_fd)) {
         spawn_err = errno;
         free(argv); free(child_envp);
@@ -1451,14 +1829,13 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
                         : (stderr_mode == STDERR_MODE_FILE_TRUNC || stderr_mode == STDERR_MODE_FILE_APPEND)
                         ? &err_fd : NULL;
     int *ctl_w_ptr = has_timing ? &ctl_p[1] : NULL;
-    start_ns = mono_ns();
     int sp_rc = darwin_spawn_child(
-        argv, argc, cwd, child_envp, prefer_pcores,
+        argv, argc, cwd, child_envp, prefer_pcores, min_stack_bytes,
         orig_stdin_open, orig_stdout_open, orig_stderr_open,
         stdin_mode, target_in_ptr,
         stdout_mode, target_out_ptr,
         stderr_mode, target_err_ptr,
-        ctl_w_ptr, &pid
+        ctl_w_ptr, &pid, &start_ns
     );
     free(argv);
     free(child_envp);
@@ -1474,6 +1851,12 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         goto close_pipes;
     }
 #else
+#if PROC_HAVE_LINUX_PERF
+    int use_pmu = linux_pmu_available();
+    if (use_pmu && make_pipe_cloexec_ge(go_p, min_fd)) {
+        use_pmu = 0;
+    }
+#endif
     pid = fork();
     if (pid < 0) {
         spawn_err = errno;
@@ -1490,6 +1873,32 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         if (out_p[0] >= 0)  close(out_p[0]);
         if (err_p[0] >= 0)  close(err_p[0]);
         if (ctl_p[0] >= 0)  close(ctl_p[0]);
+#if PROC_HAVE_LINUX_PERF
+        if (go_p[1] >= 0)   close(go_p[1]);
+        if (go_p[0] >= 0) {
+            char go_byte = 0;
+            ssize_t gr;
+            do { gr = read(go_p[0], &go_byte, 1); } while (gr < 0 && errno == EINTR);
+            (void)gr;
+            close(go_p[0]);
+            go_p[0] = -1;
+        }
+#endif
+
+#if defined(RLIMIT_STACK)
+        if (min_stack_bytes > 0) {
+            struct rlimit rl;
+            if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+                rlim_t target = 0;
+                if (compute_stack_raise_target(min_stack_bytes, rl.rlim_cur, rl.rlim_max, &target)) {
+                    rl.rlim_cur = target;
+                    (void)setrlimit(RLIMIT_STACK, &rl);
+                }
+            }
+        }
+#else
+        (void)min_stack_bytes;
+#endif
 
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
         if (child_envp) PROC_ENVIRON = child_envp;
@@ -1595,6 +2004,34 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     if (err_p[1] >= 0) { close(err_p[1]); err_p[1] = -1; }
     close(exec_p[1]); exec_p[1] = -1;
     if (ctl_p[1] >= 0) { close(ctl_p[1]); ctl_p[1] = -1; }
+#if PROC_HAVE_LINUX_PERF
+    if (go_p[0] >= 0) { close(go_p[0]); go_p[0] = -1; }
+    if (use_pmu) {
+        int cyc_err = 0, inst_err = 0;
+        cyc_fd = linux_perf_open_one(pid, PERF_COUNT_HW_CPU_CYCLES, -1, g_linux_pmu_exclude_hv);
+        if (cyc_fd < 0) cyc_err = errno;
+        inst_fd = linux_perf_open_one(pid, PERF_COUNT_HW_INSTRUCTIONS, cyc_fd, g_linux_pmu_exclude_hv);
+        if (inst_fd < 0 && cyc_fd >= 0) {
+            inst_fd = linux_perf_open_one(pid, PERF_COUNT_HW_INSTRUCTIONS, -1, g_linux_pmu_exclude_hv);
+        }
+        if (inst_fd < 0) inst_err = errno;
+        /* If self-probe succeeded but cross-PID perf_event_open is denied (e.g. Yama ptrace_scope >= 2),
+           latch PMU unavailable so subsequent spawns skip the handshake and failing syscalls. */
+        if (cyc_fd < 0 && inst_fd < 0 &&
+            (cyc_err == EACCES || cyc_err == EPERM || cyc_err == ENOSYS) &&
+            (inst_err == EACCES || inst_err == EPERM || inst_err == ENOSYS)) {
+            linux_pmu_disable();
+        }
+    }
+    if (go_p[1] >= 0) {
+        char go_byte = 'g';
+        ssize_t gw;
+        do { gw = write(go_p[1], &go_byte, 1); } while (gw < 0 && errno == EINTR);
+        (void)gw;
+        close(go_p[1]);
+        go_p[1] = -1;
+    }
+#endif
 
     /* Synchronize start_ns with execvp(2): exec_p[1] has FD_CLOEXEC so EOF fires right at execve,
        or sizeof(int) bytes arrive immediately on pre-exec failure. */
@@ -1852,21 +2289,34 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         drain_nb_cap(out_p[0], &ob, &out_open, final_out_cap);
         drain_nb_cap(err_p[0], &eb, &err_open, final_err_cap);
 #if PROC_HAVE_WAIT4
-        if (nats[1] == 0 && ru.ru_utime.tv_sec >= 0 && ru.ru_utime.tv_usec >= 0) {
-            nats[1] = (uint64_t)ru.ru_utime.tv_sec * 1000000000ull +
-                      (uint64_t)ru.ru_utime.tv_usec * 1000ull;
-        }
-        if (nats[2] == 0 && ru.ru_stime.tv_sec >= 0 && ru.ru_stime.tv_usec >= 0) {
-            nats[2] = (uint64_t)ru.ru_stime.tv_sec * 1000000000ull +
-                      (uint64_t)ru.ru_stime.tv_usec * 1000ull;
-        }
-        if (nats[3] == 0 && ru.ru_maxrss > 0) {
+        if (wr == pid && pid > 0) {
+            if (nats[1] == 0 && ru.ru_utime.tv_sec >= 0 && ru.ru_utime.tv_usec >= 0) {
+                nats[1] = (uint64_t)ru.ru_utime.tv_sec * 1000000000ull +
+                          (uint64_t)ru.ru_utime.tv_usec * 1000ull;
+            }
+            if (nats[2] == 0 && ru.ru_stime.tv_sec >= 0 && ru.ru_stime.tv_usec >= 0) {
+                nats[2] = (uint64_t)ru.ru_stime.tv_sec * 1000000000ull +
+                          (uint64_t)ru.ru_stime.tv_usec * 1000ull;
+            }
+            if (nats[3] == 0 && ru.ru_maxrss > 0) {
 #if defined(__APPLE__)
-            nats[3] = (uint64_t)ru.ru_maxrss;
+                nats[3] = (uint64_t)ru.ru_maxrss;
 #else
-            nats[3] = (uint64_t)ru.ru_maxrss * 1024ull;
+                nats[3] = (uint64_t)ru.ru_maxrss * 1024ull;
 #endif
+            }
+            ints[8]  = 1;
+            nats[11] = (ru.ru_minflt > 0) ? (uint64_t)ru.ru_minflt : 0ull;
+            nats[12] = (ru.ru_majflt > 0) ? (uint64_t)ru.ru_majflt : 0ull;
+            nats[13] = (ru.ru_nvcsw  > 0) ? (uint64_t)ru.ru_nvcsw  : 0ull;
+            nats[14] = (ru.ru_nivcsw > 0) ? (uint64_t)ru.ru_nivcsw : 0ull;
         }
+#endif
+#if PROC_HAVE_LINUX_PERF
+        if (cyc_fd >= 0) (void)ioctl(cyc_fd, PERF_EVENT_IOC_DISABLE, 0UL);
+        if (inst_fd >= 0) (void)ioctl(inst_fd, PERF_EVENT_IOC_DISABLE, 0UL);
+        if (inst_fd >= 0) nats[7] = read_linux_perf_counter(inst_fd);
+        if (cyc_fd >= 0)  nats[8] = read_linux_perf_counter(cyc_fd);
 #endif
         if (wr < 0) {
             ints[0] = EXIT_KIND_UNKNOWN;
@@ -1887,14 +2337,9 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
 
 close_pipes:
     if (spawn_err != 0) {
+        memset(ints, 0, sizeof(ints));
         ints[0] = EXIT_KIND_SPAWN_FAILED;
         ints[1] = (int64_t)spawn_err;
-        ints[2] = 0;
-        ints[3] = 0;
-        ints[4] = 0;
-        ints[5] = 0;
-        ints[6] = 0;
-        ints[7] = 0;
         memset(nats, 0, sizeof(nats));
         ob.len = 0;
         eb.len = 0;
@@ -1911,6 +2356,12 @@ close_pipes:
 #if !defined(__APPLE__)
     if (exec_p[0] >= 0) close(exec_p[0]);
     if (exec_p[1] >= 0) close(exec_p[1]);
+#if PROC_HAVE_LINUX_PERF
+    if (go_p[0] >= 0) close(go_p[0]);
+    if (go_p[1] >= 0) close(go_p[1]);
+    if (inst_fd >= 0) close(inst_fd);
+    if (cyc_fd >= 0) close(cyc_fd);
+#endif
 #endif
     if (ctl_p[0] >= 0) close(ctl_p[0]);
     if (ctl_p[1] >= 0) close(ctl_p[1]);

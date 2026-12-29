@@ -58,7 +58,8 @@ private opaque execRaw
     (timeoutMs : UInt64)
     (killGraceMs : UInt64)
     (maxStdoutBytes : UInt64)
-    (maxStderrBytes : UInt64) : IO ExecWire
+    (maxStderrBytes : UInt64)
+    (minStackBytes : UInt64) : IO ExecWire
 
 private def einval : Int := 22
 
@@ -86,9 +87,10 @@ private def decodeWire (w : ExecWire) : ExecResult :=
     else if exitKind == 1 then .signaled (UInt8.ofNat exitVal.toNat)
     else if exitKind == 2 then .spawnFailed exitVal
     else .unknown
-  let sawReady := gi 5 != 0
-  let sawDone  := gi 6 != 0
-  let hasPCore := gi 7 != 0
+  let sawReady  := gi 5 != 0
+  let sawDone   := gi 6 != 0
+  let hasPCore  := gi 7 != 0
+  let hasRusage := gi 8 != 0
   let inst := gn 7
   let cyc  := gn 8
   let phaseTiming? : Option PhaseTiming :=
@@ -103,6 +105,10 @@ private def decodeWire (w : ExecWire) : ExecResult :=
     cycles            := if cyc > 0 then some cyc else none
     pCoreInstructions := if hasPCore && inst > 0 then some (gn 9) else none
     pCoreCycles       := if hasPCore && cyc > 0 then some (gn 10) else none
+    minorFaults       := if hasRusage then some (gn 11) else none
+    majorFaults       := if hasRusage then some (gn 12) else none
+    volCtxSwitches    := if hasRusage then some (gn 13) else none
+    involCtxSwitches  := if hasRusage then some (gn 14) else none
   }
   {
     status
@@ -160,6 +166,7 @@ def execArgv (argv : Array String) (opts : ExecOptions := {}) : IO ExecResult :=
   let wire ← execRaw argv paths encodedEnv stdinBytes modes
     (clampUInt64 timeoutVal) (clampUInt64 opts.killGraceMs)
     (clampUInt64 maxStdout) (clampUInt64 maxStderr)
+    (clampUInt64 (opts.minStackBytes.getD 0))
   return decodeWire wire
 
 /-- Execute a {name}`Command` (never throws on spawn error, timeout, or non-zero exit). -/

@@ -94,11 +94,17 @@ structure PhaseTiming where
   sawDone    : Bool
   deriving Repr, BEq, Inhabited
 
-/-- CPU, memory, and hardware counter telemetry collected for a process.
-    On macOS, {lit}`instructions`/{lit}`cycles` and {lit}`pCore*` come from {lit}`proc_pid_rusage`
-    ({lit}`RUSAGE_INFO_V6`/{lit}`V4`) and track the direct child task, whereas {lit}`userNs`/{lit}`sysNs`
-    include reaped descendants. {lit}`pCoreCycles = some 0` on a heterogeneous host
-    is distinct from {lean}`none` (non-heterogeneous host or counters unavailable). -/
+/-- CPU, memory, OS {lit}`rusage`, and hardware counter telemetry collected for a process.
+    * On macOS, {lit}`instructions`/{lit}`cycles` and {lit}`pCore*` come from {lit}`proc_pid_rusage`
+      ({lit}`RUSAGE_INFO_V6`/{lit}`V4`) and track the direct child task, whereas {lit}`userNs`/{lit}`sysNs`
+      include reaped descendants. {lit}`pCoreCycles = some 0` on a heterogeneous host
+      is distinct from {lean}`none` (non-heterogeneous host or counters unavailable).
+    * On Linux, {lit}`instructions`/{lit}`cycles` are collected via {lit}`perf_event_open(2)`
+      ({lit}`PERF_COUNT_HW_INSTRUCTIONS` / {lit}`PERF_COUNT_HW_CPU_CYCLES`, user-mode, inherited across
+      descendants, and scaled when PMU-multiplexed) when permitted by the kernel and host PMU.
+    * On POSIX platforms with {lit}`wait4(2)` (macOS, Linux, BSDs), {lit}`minorFaults`, {lit}`majorFaults`,
+      {lit}`volCtxSwitches`, and {lit}`involCtxSwitches` report {lit}`struct rusage` counters for the reaped
+      child and its descendants (and are {lean}`none` for {lit}`pidUsage` or {lit}`spawnFailed`). -/
 structure ResourceUsage where
   /-- User-mode CPU time in nanoseconds (including reaped descendants). -/
   userNs            : Nat := 0
@@ -106,14 +112,22 @@ structure ResourceUsage where
   sysNs             : Nat := 0
   /-- Peak resident memory / physical footprint in bytes. -/
   peakMemBytes      : Nat := 0
-  /-- Retired CPU instructions for the child task, when hardware counters are available. -/
+  /-- Retired CPU instructions, when hardware counters are available. -/
   instructions      : Option Nat := none
-  /-- Elapsed CPU cycles for the child task, when hardware counters are available. -/
+  /-- Elapsed CPU cycles, when hardware counters are available. -/
   cycles            : Option Nat := none
   /-- Instructions retired on Apple Silicon Performance cores ({lit}`RUSAGE_INFO_V6`). -/
   pCoreInstructions : Option Nat := none
   /-- Cycles executed on Apple Silicon Performance cores ({lit}`RUSAGE_INFO_V6`). -/
   pCoreCycles       : Option Nat := none
+  /-- Minor (soft / page-reclaim) page faults ({lit}`ru_minflt`, including reaped descendants). -/
+  minorFaults       : Option Nat := none
+  /-- Major (hard / I/O-backed) page faults ({lit}`ru_majflt`, including reaped descendants). -/
+  majorFaults       : Option Nat := none
+  /-- Voluntary context switches ({lit}`ru_nvcsw`, including reaped descendants). -/
+  volCtxSwitches    : Option Nat := none
+  /-- Involuntary context switches / preemptions ({lit}`ru_nivcsw`, including reaped descendants). -/
+  involCtxSwitches  : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- Total user + system CPU time in nanoseconds. -/
@@ -204,7 +218,13 @@ structure ExecOptions where
   /-- macOS Apple Silicon only: opt-in to promoting parent QoS and launching via {lit}`/usr/sbin/taskpolicy -a --`.
       Caveat: because {lit}`/usr/sbin/taskpolicy` is SIP-protected, macOS {lit}`dyld` strips {lit}`DYLD_*`
       environment variables when {lit}`preferPCores := true`. -/
-  preferPCores : Bool := false
+  preferPCores  : Bool := false
+  /-- Optional minimum soft stack limit ({lit}`RLIMIT_STACK`) in bytes for the child process.
+      Best-effort and raise-only: raises the child's soft limit up to {lit}`min(bytes, rlim_max)`
+      without ever lowering below the inherited soft limit, and without mutating the parent
+      process's {lit}`RLIMIT_STACK`. (On macOS, executables linked with a custom {lit}`-Wl,-stack_size`
+      keep their fixed stack reservation if XNU rejects raising beyond it.) -/
+  minStackBytes : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- Command specification combining executable, arguments, and {name}`ExecOptions`.
@@ -307,6 +327,12 @@ def Command.withPhaseTiming (c : Command) (cfg : PhaseTimingConfig := {}) : Comm
 def Command.withPreferPCores (c : Command) (enable : Bool := true) : Command :=
   { c with preferPCores := enable }
 
+/-- Request a best-effort minimum soft stack size ({lit}`RLIMIT_STACK`, in bytes) for the child process,
+    clamped to {lit}`rlim_max` and never lowered below the inherited soft limit.
+    See {name}`ExecOptions.minStackBytes`. -/
+def Command.withMinStackBytes (c : Command) (bytes : Nat) : Command :=
+  { c with minStackBytes := some bytes }
+
 /-- Complete outcome of a one-shot process execution.
     Raw captured outputs are stored in {lit}`stdoutBytes` / {lit}`stderrBytes`; UTF-8 decoded views are
     available via {lit}`stdout`, {lit}`stderr`, {lit}`stdout?`, {lit}`stderr?`, {lit}`stdoutTrimmed`, and {lit}`stderrTrimmed`. -/
@@ -319,7 +345,7 @@ structure ExecResult where
   wallNs          : Nat
   /-- Optional monotonic startup/steady/teardown breakdown when {lit}`READY\n` was received on fd 3. -/
   phaseTiming     : Option PhaseTiming := none
-  /-- CPU, memory, and hardware counter telemetry collected for the process. -/
+  /-- CPU, memory, OS {lit}`rusage`, and hardware counter telemetry collected for the process. -/
   usage           : ResourceUsage := {}
   /-- {lean}`true` if captured stdout exceeded the configured {name}`StdoutTarget.capture` byte limit. -/
   stdoutTruncated : Bool

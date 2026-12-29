@@ -415,13 +415,26 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
        rReadyDone.succeeded && rReadyDone.stdoutTrimmed == "rd_ok" && rdOk &&
        rPartial.succeeded && rPartial.stdoutTrimmed == "p_ok" && partOk)
 
-  -- ResourceUsage telemetry helpers + pidUsage
+  -- ResourceUsage telemetry helpers + pidUsage + wait4 rusage counters
   let mkUsage (inst? cyc? pCyc? : Option Nat) : ResourceUsage :=
     { instructions := inst?, cycles := cyc?, pCoreCycles := pCyc? }
   let myPid ← IO.Process.getPID
   let uSelf ← Process.pidUsage myPid
   let uZero ← Process.pidUsage 0
-  check "ResourceUsage.ipcX100/pCoreShareBps and pidUsage handle boundary values" (
+  let rRusage ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 50 ]; do i=$((i+1)); done"]
+    { timeoutMs := some 5000 }
+  let rSpawnFail ← Process.exec "/nonexistent_lean_proc_rusage_999" #[] { timeoutMs := some 5000 }
+  let rusageOk :=
+    rRusage.succeeded &&
+    rRusage.usage.minorFaults.isSome && rRusage.usage.minorFaults.getD 0 > 0 &&
+    rRusage.usage.majorFaults.isSome &&
+    rRusage.usage.volCtxSwitches.isSome &&
+    rRusage.usage.involCtxSwitches.isSome &&
+    rSpawnFail.usage.minorFaults.isNone &&
+    rSpawnFail.usage.majorFaults.isNone &&
+    rSpawnFail.usage.volCtxSwitches.isNone &&
+    rSpawnFail.usage.involCtxSwitches.isNone
+  check "ResourceUsage.ipcX100/pCoreShareBps, pidUsage, and wait4 rusage counters handle boundary values" (
     (mkUsage (some 2500) (some 1000) (some 950)).ipcX100 == some 250 &&
     (mkUsage (some 2500) (some 1000) (some 950)).pCoreShareBps == some 9500 &&
     (mkUsage (some 2500) (some 1000) (some 0)).pCoreShareBps == some 0 &&
@@ -431,8 +444,140 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
     (mkUsage none (some 1000) none).ipcX100 == none &&
     (mkUsage (some 2500) (some 1000) none).pCoreShareBps == none &&
     myPid > 0 && (!System.Platform.isOSX || uSelf.peakMemBytes > 0) &&
-    uZero.peakMemBytes == 0 && uZero.cycles.isNone && uZero.pCoreCycles.isNone
+    uSelf.minorFaults.isNone && uSelf.majorFaults.isNone &&
+    uSelf.volCtxSwitches.isNone && uSelf.involCtxSwitches.isNone &&
+    uZero.peakMemBytes == 0 && uZero.cycles.isNone && uZero.pCoreCycles.isNone &&
+    uZero.minorFaults.isNone && rusageOk
   )
+
+  -- Child RLIMIT_STACK raising (minStackBytes): raise, clamp to rlim_max, never lower, preserve parent, and survive preferPCores/PATH/phaseTiming
+  let rShStack ← (Command.new "sh" #["-c", "printf 'READY\\nDONE\\n' >&3; ulimit -s"]
+    |>.withMinStackBytes (32 * 1024 * 1024)
+    |>.withPhaseTiming {}
+    |>.withTimeoutMs 5000).exec
+  let rBadStackExe ← Process.exec "/nonexistent_lean_proc_stack_999" #[]
+    { minStackBytes := some (32 * 1024 * 1024), timeoutMs := some 5000 }
+  let rBadStackCwd ← Process.exec "/bin/sh" #["-c", "echo ok"]
+    { cwd := some "/nonexistent_lean_proc_cwd_999", minStackBytes := some (32 * 1024 * 1024), timeoutMs := some 5000 }
+  check "Command.withMinStackBytes works with PATH lookup, phaseTiming, and reports spawnFailed cleanly"
+    (rShStack.succeeded && !rShStack.stdoutTrimmed.isEmpty && rShStack.phaseTiming.isSome &&
+     rBadStackExe.spawnErrno != 0 && rBadStackCwd.spawnErrno != 0)
+
+  if let some pyBin ← Env.findInPath "python3" then
+    let pyRlimScript :=
+      "import resource\ns, h = resource.getrlimit(resource.RLIMIT_STACK)\nprint(f'{s} {h}')\n"
+    let parseRlim (r : ExecResult) : Option (Int × Int) :=
+      if !r.succeeded then none
+      else match r.stdoutTrimmed.splitOn " " with
+        | [sStr, hStr] =>
+          match sStr.toInt?, hStr.toInt? with
+          | some s, some h => some (s, h)
+          | _, _           => none
+        | _ => none
+    let queryRlim (opts : ExecOptions) : IO (Option (Int × Int)) := do
+      let res ← Process.exec pyBin.toString #["-c", pyRlimScript] { opts with timeoutMs := some 5000 }
+      return parseRlim res
+    let base? ← queryRlim {}
+    let zero? ← queryRlim { minStackBytes := some 0 }
+    let tiny? ← queryRlim { minStackBytes := some 4096 }
+    let req32 : Nat := 32 * 1024 * 1024
+    let r32Res ← (Command.new pyBin.toString #["-c", pyRlimScript]
+      |>.withMinStackBytes req32
+      |>.withTimeoutMs 5000).exec
+    let raised32? := parseRlim r32Res
+    let clamped1G? ← queryRlim { minStackBytes := some (1024 * 1024 * 1024) }
+    let hugeInf? ← queryRlim { minStackBytes := some UInt64.size }
+    let pcore32? ← queryRlim { minStackBytes := some req32, preferPCores := true }
+    let after? ← queryRlim {}
+    let stackOk := match base?, zero?, tiny?, raised32?, clamped1G?, hugeInf?, pcore32?, after? with
+      | some (bS, bH), some (zS, _), some (tS, _), some (r32S, _), some (c1GS, _), some (hInfS, _), some (p32S, _), some (aS, _) =>
+        let expectedFor (req : Int) : Int :=
+          if bS < 0 then bS
+          else
+            let want := max bS req
+            if bH < 0 then want else min bH want
+        let exp32 := expectedFor (Int.ofNat req32)
+        let exp1G := expectedFor (Int.ofNat (1024 * 1024 * 1024))
+        zS == bS && tS == bS && aS == bS &&
+        (if exp32 < 0 then r32S < 0 else r32S >= exp32) &&
+        (if exp1G < 0 then c1GS < 0 else c1GS >= exp1G) &&
+        (if bH >= 0 then c1GS <= bH && hInfS == bH else hInfS < 0 || hInfS >= exp1G) &&
+        (if exp32 < 0 then p32S < 0 else p32S >= exp32)
+      | _, _, _, _, _, _, _, _ => false
+    -- Also verify minorFaults reflects page touches in Python
+    let rFaults ← Process.exec pyBin.toString #["-c", "b = bytearray(4 * 1024 * 1024); b[0] = 1; b[-1] = 2"]
+      { timeoutMs := some 5000 }
+    if !(stackOk && rFaults.succeeded && rFaults.usage.minorFaults.getD 0 > 0) then
+      IO.eprintln s!"[diag] base={repr base?} zero={repr zero?} tiny={repr tiny?} r32={repr raised32?} c1G={repr clamped1G?} hugeInf={repr hugeInf?} p32={repr pcore32?} after={repr after?} faults={repr rFaults.usage.minorFaults}"
+    check "minStackBytes raises RLIMIT_STACK, clamps to rlim_max/UInt64.size, never lowers, survives preferPCores, and isolates parent"
+      (stackOk && rFaults.succeeded && rFaults.usage.minorFaults.getD 0 > 0)
+
+    -- Concurrent minStackBytes spawns (raised and unraised in parallel) stay isolated without deadlocks
+    let mut concTasks : Array (Task (Except IO.Error (Bool × Option (Int × Int)))) := #[]
+    for idx in [0:6] do
+      let wantRaise := idx % 2 == 0
+      let opts : ExecOptions :=
+        if wantRaise then { minStackBytes := some req32 } else {}
+      let t ← IO.asTask (prio := .dedicated) do
+        let r ← queryRlim opts
+        return (wantRaise, r)
+      concTasks := concTasks.push t
+    let mut concOk := true
+    for t in concTasks do
+      let (wantRaise, got?) ← IO.ofExcept (← IO.wait t)
+      match base?, got? with
+      | some (bS, bH), some (gS, _) =>
+        let exp32 : Int :=
+          if bS < 0 then bS
+          else
+            let want := max bS (Int.ofNat req32)
+            if bH < 0 then want else min bH want
+        if wantRaise then
+          if !(if exp32 < 0 then gS < 0 else gS >= exp32) then concOk := false
+        else
+          if gS != bS then concOk := false
+      | _, _ => concOk := false
+    check "concurrent minStackBytes spawns stay isolated across threads without deadlocks" concOk
+
+    -- FD isolation (macOS POSIX_SPAWN_CLOEXEC_DEFAULT parity), stdio/env/cwd/PATH, ENOEXEC script fallback, and timeout with minStackBytes
+    IO.FS.withTempDir fun d => do
+      let probeFile := d / "fd_leak_probe.txt"
+      let hLeak ← IO.FS.Handle.mk probeFile .write
+      hLeak.putStr "parent_fd\n"
+      hLeak.flush
+      let fdCheckScript :=
+        "import os, sys\nst_t = os.stat(sys.argv[1])\nleaked = False\nfor fd in range(3, 128):\n    try:\n        st = os.fstat(fd)\n        if st.st_dev == st_t.st_dev and st.st_ino == st_t.st_ino:\n            leaked = True\n    except OSError:\n        pass\nprint('LEAKED' if leaked else 'CLEAN')\n"
+      let rFdCheck ← Process.exec pyBin.toString #["-c", fdCheckScript, probeFile.toString]
+        { minStackBytes := some req32, timeoutMs := some 5000 }
+      -- Keep hLeak alive across the child spawn
+      hLeak.putStr "still_open\n"
+      hLeak.flush
+      let fdIsoOk := rFdCheck.succeeded && (!System.Platform.isOSX || rFdCheck.stdoutTrimmed == "CLEAN")
+
+      -- Shebang-less executable script (ENOEXEC -> /bin/sh fallback), relative PATH under cwd, EnvPolicy.clear, Stdin.bytes, StdoutTarget.file, StderrTarget.toStdout
+      let binDir := d / "s_bin"
+      IO.FS.createDirAll binDir
+      let noShebang := binDir / "no_shebang_probe"
+      IO.FS.writeFile noShebang "read line\nprintf 'in=%s env=%s home=%s\\n' \"$line\" \"$CUSTOM_V\" \"${HOME-UNSET}\"\nprintf 'err_line\\n' >&2\n"
+      let _ ← Process.exec "/bin/chmod" #["+x", noShebang.toString] { timeoutMs := some 5000 }
+      let outFile := d / "merged_stack.out"
+      let rFeature ← Process.exec "no_shebang_probe" #[] {
+        cwd := some d
+        env := .clear #[("PATH", "s_bin:/usr/bin:/bin"), ("CUSTOM_V", "ok42")]
+        stdin := .bytes "hello_stdin\n".toUTF8
+        stdout := .file outFile false
+        stderr := .toStdout
+        minStackBytes := some req32
+        timeoutMs := some 5000
+      }
+      let mergedTxt ← if rFeature.succeeded then IO.FS.readFile outFile else pure ""
+      let rToStack ← Process.exec "/bin/sleep" #["5"]
+        { minStackBytes := some req32, timeoutMs := some 120, killGraceMs := 0 }
+      check "minStackBytes preserves FD isolation, stdio/env/cwd/PATH routing, ENOEXEC /bin/sh fallback, and timeouts"
+        (fdIsoOk && rFeature.succeeded &&
+         mergedTxt.contains "in=hello_stdin env=ok42 home=UNSET" &&
+         mergedTxt.contains "err_line" &&
+         rToStack.timedOut && rToStack.status == .signaled 9)
 
   -- Bare-metal macOS Apple Silicon RUSAGE_INFO_V6 + preferPCores
   let rUname ← Process.exec "/usr/bin/uname" #["-sm"] { timeoutMs := some 5000 }
@@ -452,6 +597,16 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
       check "bare-metal macOS Apple Silicon populates instructions, cycles, IPC, and P-core share with preferPCores"
         (rCpu.succeeded && rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome &&
          rCpu.ipcX100.isSome && pOk)
+  else if !System.Platform.isOSX then
+    -- Linux / POSIX hardware counters via perf_event_open(2): consistent when host PMU permits, clean none when restricted
+    let rCpu ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 500 ]; do i=$((i+1)); done"]
+      { timeoutMs := some 5000 }
+    let ipcOk :=
+      if rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome then rCpu.ipcX100.isSome
+      else rCpu.ipcX100.isNone
+    check "non-macOS hardware counters are self-consistent when PMU is available and never report macOS P-core stats"
+      (rCpu.succeeded && ipcOk &&
+       rCpu.usage.pCoreInstructions.isNone && rCpu.usage.pCoreCycles.isNone && rCpu.pCoreShareBps.isNone)
 
 private def testWorker : IO Unit := do
   -- Nonexistent executable, empty cwd, and invalid env fail immediately (both preferPCores false & true)

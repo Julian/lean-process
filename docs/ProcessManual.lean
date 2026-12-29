@@ -98,13 +98,24 @@ file := "platform-notes"
   (`run`, `output`, `spawn`) and `IO.FS`. If a module has `open IO` in scope alongside
   `import Process`, qualify top-level calls as `_root_.Process.run` / `_root_.Process.output`
   (or avoid opening both `IO` and `Process` in the same scope).
-* *Supported platforms*: POSIX (macOS, Linux, and BSDs). On macOS, spawning uses async-signal-safe
-  `posix_spawn` with `POSIX_SPAWN_SETSID`, `POSIX_SPAWN_CLOEXEC_DEFAULT`, and `kqueue` (`EVFILT_PROC`);
-  on Linux, `fork` + `execvp` + `pidfd_open` + `poll`; on BSDs, `pipe2(O_CLOEXEC)` + `poll`.
+* *Supported platforms*: POSIX (macOS, Linux, and BSDs). On macOS, spawning uses `posix_spawn`
+  with `POSIX_SPAWN_SETSID`, `POSIX_SPAWN_CLOEXEC_DEFAULT`, and `kqueue` (`EVFILT_PROC`), falling
+  back to a direct-syscall `fork` + `setrlimit` + `execve` path (closing stray file descriptors to
+  preserve `POSIX_SPAWN_CLOEXEC_DEFAULT` isolation) only when `minStackBytes` raises `RLIMIT_STACK`
+  above the inherited soft limit; on Linux, `fork` + `execvp` + `pidfd_open` + `poll`; on BSDs,
+  `pipe2(O_CLOEXEC)` + `poll`.
 * *macOS Apple Silicon `preferPCores`*: Defaults to `false`. Enabling `preferPCores := true`
   promotes parent QoS and launches children through `/usr/sbin/taskpolicy -a --` on heterogeneous
   Apple Silicon hosts. Because `/usr/sbin/taskpolicy` is SIP-protected, macOS `dyld` strips
   `DYLD_*` environment variables whenever `preferPCores := true`.
+* *Hardware counters and `rusage` telemetry*: One-shot executions populate `wait4` OS counters
+  (`minorFaults`, `majorFaults`, `volCtxSwitches`, `involCtxSwitches`) on POSIX platforms with
+  `wait4`, plus CPU `instructions` and `cycles` via `proc_pid_rusage` on macOS and
+  `perf_event_open(2)` on Linux (when permitted by the kernel/PMU, with a one-time host probe so
+  restricted hosts incur zero per-spawn overhead).
+* *Child stack size (`minStackBytes`)*: Best-effort, raise-only `RLIMIT_STACK` boost clamped to
+  `rlim_max` without lowering below the inherited soft limit and without mutating the parent
+  process's `RLIMIT_STACK`.
 * *Relative file redirects*: `Stdin.file`, `StdoutTarget.file`, and `StderrTarget.file` are opened
   in the parent before `chdir(cwd)`, so relative paths resolve against the parent's working
   directory.
