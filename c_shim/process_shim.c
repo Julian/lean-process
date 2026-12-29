@@ -485,7 +485,6 @@ static void write_errno_and_exit(int fd, int e) {
 }
 #endif
 
-#if defined(__APPLE__)
 static const char *lookup_env_path(char **envp) {
     char **e = envp ? envp : PROC_ENVIRON;
     if (e) {
@@ -495,6 +494,8 @@ static const char *lookup_env_path(char **envp) {
     }
     return "/usr/bin:/bin";
 }
+
+#if defined(__APPLE__)
 
 /* Validate `cwd` and resolve `exe` against child `envp`'s `PATH` (returning an exact errno).
    Used both to pre-validate before `/usr/sbin/taskpolicy -a --` (which otherwise exits 66) AND
@@ -633,7 +634,8 @@ static int darwin_spawn_child(
     if (use_tp) {
         int pre_err = darwin_resolve_exec(argv[0], cwd, envp, NULL);
         if (pre_err != 0) return pre_err;
-    } else if ((envp != NULL || cwd != NULL) && strchr(argv[0], '/') == NULL) {
+    } else if ((envp != NULL || cwd != NULL || lookup_env_path(NULL)[0] == '\0') &&
+               strchr(argv[0], '/') == NULL) {
         int res_err = darwin_resolve_exec(argv[0], cwd, envp, &resolved_exe);
         if (res_err != 0) return res_err;
     }
@@ -776,7 +778,7 @@ typedef struct {
 
 static int check_exited(pid_t pid, child_wait_t *cw) {
     if (cw->exited) return 1;
-#if !defined(__OpenBSD__)
+#if defined(WEXITED) && defined(WNOWAIT)
     siginfo_t si;
     int w;
     do {
@@ -1573,6 +1575,10 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
             int d3;
             do { d3 = dup2(ctl_p[1], PROC_TIMING_CHILD_FD); } while (d3 < 0 && errno == EINTR);
             if (d3 < 0) write_errno_and_exit(exec_p[1], errno);
+        }
+
+        if (strchr(argv[0], '/') == NULL && lookup_env_path(PROC_ENVIRON)[0] == '\0') {
+            write_errno_and_exit(exec_p[1], ENOENT);
         }
 
         execvp(argv[0], argv);

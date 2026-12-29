@@ -206,4 +206,8 @@ def output (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}
 def outputBytes (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ByteArray :=
   ({ opts with cmd, args } : Command).outputBytes
 
+/-- Top-level convenience: execute `cmd` with inherited stdio and return its `ExitStatus`. -/
+def status (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ExitStatus :=
+  ({ opts with cmd, args } : Command).status
+
 end Process

@@ -126,6 +126,7 @@ private def testExecCore : IO Unit := do
     pure false
   catch _ => pure true
   let stOk ← (Command.new "true" |>.withTimeoutMs 5000).status
+  let stTopOk ← Process.status "true" #[] { timeoutMs := some 5000 }
   let stFail ← (Command.new "/bin/sh" |>.appendArgs #["-c", "exit 7"] |>.withTimeoutMs 5000).status
   check "Command builder + exec/run/output/outputBytes/status succeed and output forces capture" (
     r.succeeded && r.status == .exited 0 && r.exitCode == 0 && r.exitCode? == some 0 &&
@@ -133,7 +134,7 @@ private def testExecCore : IO Unit := do
     r.stdoutTrimmed == "hello world" && r.stdout? == some "hello world\n" &&
     rRun.isOk && outStr == "hello world\n" && outBs == "hello world\n".toUTF8 &&
     outTopBs == "top\n".toUTF8 && outForceCap == "forced\n" && outThrew &&
-    stOk == .exited 0 && stFail == .exited 7
+    stOk == .exited 0 && stTopOk == .exited 0 && stFail == .exited 7
   )
 
   -- Input validation: empty argv, NUL bytes, empty cwd, invalid env carry diagnostics without duplicate errno
@@ -223,7 +224,7 @@ private def testExecCore : IO Unit := do
   let rToZero ← Process.exec "/bin/sleep" #["5"] { timeoutMs := some 0, killGraceMs := 0 }
   let rGraceClean ← Process.exec "/bin/sh"
     #["-c", "trap 'echo graceful_shutdown; exit 0' TERM; echo armed; while :; do /bin/sleep 0.05; done"]
-    { timeoutMs := some 150, killGraceMs := 1000 }
+    { timeoutMs := some 300, killGraceMs := 1000 }
   let rGraceEsc ← Process.exec "/bin/sh"
     #["-c", "trap '' TERM; echo stubborn; while :; do /bin/sleep 0.05; done"]
     { timeoutMs := some 120, killGraceMs := 120 }

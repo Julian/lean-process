@@ -19,8 +19,7 @@ and `Process.PhaseTimingConfig` can isolate steady-state latency cleanly.
 -/
 
 private def openTimingHandle? : IO (Option IO.FS.Handle) := do
-  let fdStr? := (← IO.getEnv "MEL_TIMING_FD").orElse fun _ => none
-  let fdStr? ← match fdStr? with
+  let fdStr? ← match ← IO.getEnv "MEL_TIMING_FD" with
     | some s => pure (some s)
     | none   => IO.getEnv "PROCESS_TIMING_FD"
   let some fdStr := fdStr? | return none

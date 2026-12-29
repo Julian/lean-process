@@ -221,7 +221,10 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   let pathTouched := match opts.env with
     | .clear _          => true
     | .inherit overrides => overrides.any fun (k, _) => k == "PATH"
-  if useTp || (System.Platform.isOSX && !spawnExe.contains '/' && (pathTouched || opts.cwd.isSome)) then
+  let emptyInheritedPath ←
+    if pathTouched then pure false
+    else pure ((← IO.getEnv "PATH") == some "")
+  if useTp || (!spawnExe.contains '/' && (pathTouched || opts.cwd.isSome || emptyInheritedPath)) then
     match ← resolveWorkerExec spawnExe opts.cwd opts.env with
     | .error e => return .error e
     | .ok resolved =>
@@ -438,8 +441,9 @@ def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO Re
     if ← w.outCh.isClosed then return .eof
     return .timedOut
   | some ms =>
+    let clampedMs := min ms ((1 <<< 50) - 1)
     let sel : Std.Async.Async ReadLine := do
-      let timerSel ← Std.Async.Selector.sleep (Std.Time.Millisecond.Offset.ofNat ms)
+      let timerSel ← Std.Async.Selector.sleep (Std.Time.Millisecond.Offset.ofNat clampedMs)
       Std.Async.Selectable.one #[
         .case w.outCh.recvSelector fun
           | some r => pure r
