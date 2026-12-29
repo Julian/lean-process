@@ -161,12 +161,11 @@ gh actions-lock --verify
 standalone with [Melpomene](https://github.com/Julian/Melpomene):
 
 ```bash
-mel doctor
 mel diagnose --bench argv
-mel scale --bench argv
-mel scale --bench worker-ipc
+mel diagnose --bench argv --scale
+mel diagnose --bench worker-ipc --scale
 mel probe --bench argv --reps 2
-mel compare --bench argv --blocks 8 --min-win-blocks 8
+mel compare --bench argv --blocks 16
 ```
 
 ## License

@@ -86,7 +86,10 @@ private def isSafeShellChar (c : Char) : Bool :=
 def quote (arg : String) : String :=
   if arg.isEmpty then "''"
   else if arg.all isSafeShellChar then arg
-  else "'" ++ arg.replace "'" "'\"'\"'" ++ "'"
+  else if !arg.contains '\'' then "'" ++ arg ++ "'"
+  else
+    let body := arg.foldl (fun acc c => if c == '\'' then acc ++ "'\"'\"'" else acc.push c) "'"
+    body.push '\''
 
 /-- Join argv tokens into a POSIX-shell-safe command string (matches Python `shlex.join`). -/
 def join (argv : Array String) : String :=

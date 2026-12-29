@@ -6,7 +6,7 @@ open Process
 # `lean-process` Self-Benchmark Driver (`process-bench`)
 
 Deterministic workloads over `lean-process`'s core hot paths for benchmarking and profiling
-with Melpomene (`mel diagnose`, `mel scale`, `mel probe`, `mel compare`):
+with Melpomene (`mel diagnose`, `mel diagnose --scale`, `mel probe`, `mel compare`):
   - `argv <n>`       : `Process.Argv.join` + `Process.Argv.splitStrict` round-trip over `n` realistic command lines.
   - `exec-echo <n>`  : `n` one-shot `Process.exec` invocations capturing stdout (C shim spawn/kqueue/rusage path).
   - `exec-pipe <n>`  : `n` duplex `Stdin.bytes` + custom `EnvPolicy` invocations through `/bin/cat`.
