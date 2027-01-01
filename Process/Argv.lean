@@ -1,3 +1,5 @@
+module
+
 /-!
 # POSIX Shell Argv Splitting and Quoting ({lit}`Process.Argv`)
 
@@ -6,24 +8,24 @@ joining ({lit}`join`) utilities modeled after Python's {lit}`shlex`.
 -/
 namespace Process.Argv
 
-@[inline] private def byteAt (s : String) (n : Nat) (hn : n = s.utf8ByteSize)
+@[inline] def byteAt (s : String) (n : Nat) (hn : n = s.utf8ByteSize)
     (i : Nat) (h : i < n) : UInt8 :=
   s.getUTF8Byte ⟨i⟩ (by rw [String.Pos.Raw.lt_iff]; simpa [String.rawEndPos, hn] using h)
 
-@[inline] private def isWsByte (b : UInt8) : Bool :=
+@[inline] def isWsByte (b : UInt8) : Bool :=
   b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
 
-@[inline] private def isDblQuoteEscapableByte (b : UInt8) : Bool :=
+@[inline] def isDblQuoteEscapableByte (b : UInt8) : Bool :=
   b == 0x22 || b == 0x5C || b == 0x24 || b == 0x60
 
-@[inline] private def isUnqSpecialByte (b : UInt8) : Bool :=
+@[inline] def isUnqSpecialByte (b : UInt8) : Bool :=
   (b <= 0x27 && (b == 0x20 || b == 0x27 || b == 0x22 || b == 0x09 || b == 0x0A || b == 0x0D)) ||
   b == 0x5C
 
-@[inline] private def isDblSpecialByte (b : UInt8) : Bool :=
+@[inline] def isDblSpecialByte (b : UInt8) : Bool :=
   b == 0x22 || b == 0x5C
 
-@[inline] private def flushSpan (src cur : String) (segStart stop : Nat) : String :=
+@[inline] def flushSpan (src cur : String) (segStart stop : Nat) : String :=
   if segStart < stop then
     let slice := String.Pos.Raw.extract src ⟨segStart⟩ ⟨stop⟩
     if cur.isEmpty then slice else cur ++ slice
@@ -31,7 +33,7 @@ namespace Process.Argv
     cur
 
 -- Tight inner byte scanners returning erased-proof `{ j : Nat // i ≤ j }` (bare `Nat` at runtime).
-private def scanWs (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
+def scanWs (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
   if h : i < n then
     if isWsByte (byteAt s n hn i h) then
       let ⟨j, hj⟩ := scanWs s n hn (i + 1)
@@ -40,7 +42,7 @@ private def scanWs (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : 
   else ⟨i, Nat.le_refl i⟩
 termination_by n - i
 
-private def scanUnq (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
+def scanUnq (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
   if h : i < n then
     if isUnqSpecialByte (byteAt s n hn i h) then ⟨i, Nat.le_refl i⟩
     else
@@ -49,7 +51,7 @@ private def scanUnq (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) :
   else ⟨i, Nat.le_refl i⟩
 termination_by n - i
 
-private def scanSgl (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
+def scanSgl (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
   if h : i < n then
     if byteAt s n hn i h == 0x27 then ⟨i, Nat.le_refl i⟩
     else
@@ -58,7 +60,7 @@ private def scanSgl (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) :
   else ⟨i, Nat.le_refl i⟩
 termination_by n - i
 
-private def scanDbl (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
+def scanDbl (s : String) (n : Nat) (hn : n = s.utf8ByteSize) (i : Nat) : { j : Nat // i ≤ j } :=
   if h : i < n then
     if isDblSpecialByte (byteAt s n hn i h) then ⟨i, Nat.le_refl i⟩
     else
@@ -70,7 +72,7 @@ termination_by n - i
 -- Span-oriented POSIX shell splitter. Every delimiter/escape trigger is ASCII (< 0x80),
 -- so every slice boundary lies on a UTF-8 code-point boundary.
 -- mode: 0 = unquoted, 1 = inSgl, 2 = inDbl
-private def splitLoop (cmdLine : String) (i : Nat) (mode : UInt8)
+def splitLoop (cmdLine : String) (i : Nat) (mode : UInt8)
     (hasToken : Bool) (cur : String) (tokens : Array String) :
     Array String × Option String :=
   if _h : i < cmdLine.utf8ByteSize then
@@ -171,24 +173,24 @@ private def splitLoop (cmdLine : String) (i : Nat) (mode : UInt8)
     (tokens, err?)
 termination_by cmdLine.utf8ByteSize - i
 
-private def splitAux (cmdLine : String) : Array String × Option String :=
-  splitLoop cmdLine 0 0 false "" (Array.mkEmpty 8)
+def splitAux (cmdLine : String) : Array String × Option String :=
+  splitLoop cmdLine 0 0 false "" (Array.emptyWithCapacity 8)
 
 /-- Split a command string into argv tokens respecting POSIX single quotes, double quotes
     (escaping {lit}`\"`, {lit}`\\`, {lit}`\$`, {lit}`` \` ``, and {lit}`\\\n`), and unquoted backslash escapes
     (including {lit}`\\\n` line continuation).
     Total: recovers best-effort on unterminated quotes or trailing backslashes. -/
-def split (cmdLine : String) : Array String :=
+public def split (cmdLine : String) : Array String :=
   (splitAux cmdLine).1
 
 /-- Strict variant of {name}`split` returning {name}`Except.error` on unterminated quotes or trailing backslash. -/
-def splitStrict (cmdLine : String) : Except String (Array String) :=
+public def splitStrict (cmdLine : String) : Except String (Array String) :=
   let (toks, err?) := splitAux cmdLine
   match err? with
   | none   => .ok toks
   | some e => .error e
 
-@[inline] private def isSafeShellByte (b : UInt8) : Bool :=
+@[inline] def isSafeShellByte (b : UInt8) : Bool :=
   (b >= 0x61 && b <= 0x7A) ||
   (b >= 0x41 && b <= 0x5A) ||
   (b >= 0x30 && b <= 0x39) ||
@@ -197,7 +199,7 @@ def splitStrict (cmdLine : String) : Except String (Array String) :=
   b == 0x2F || b == 0x2D
 
 -- Append remaining segments of arg starting at segStart, replacing each ' with '"'"', then close '.
-private def appendQuotedSglLoop (arg : String) (n : Nat) (hn : n = arg.utf8ByteSize)
+def appendQuotedSglLoop (arg : String) (n : Nat) (hn : n = arg.utf8ByteSize)
     (segStart i : Nat) (out : String) : String :=
   if h : i < n then
     if byteAt arg n hn i h == 0x27 then
@@ -215,7 +217,7 @@ private def appendQuotedSglLoop (arg : String) (n : Nat) (hn : n = arg.utf8ByteS
 termination_by n - i
 
 -- Scan safe shell bytes; as soon as an unsafe byte is encountered, branch directly to single-quote handling.
-private def appendQuotedScan (acc arg : String) (n : Nat) (hn : n = arg.utf8ByteSize) (i : Nat) : String :=
+def appendQuotedScan (acc arg : String) (n : Nat) (hn : n = arg.utf8ByteSize) (i : Nat) : String :=
   if h : i < n then
     let b := byteAt arg n hn i h
     if isSafeShellByte b then
@@ -231,17 +233,17 @@ private def appendQuotedScan (acc arg : String) (n : Nat) (hn : n = arg.utf8Byte
     if acc.isEmpty then arg else acc ++ arg
 termination_by n - i
 
-@[inline] private def appendQuoted (acc arg : String) : String :=
+@[inline] def appendQuoted (acc arg : String) : String :=
   let n := arg.utf8ByteSize
   if n == 0 then acc ++ "''"
   else appendQuotedScan acc arg n rfl 0
 
 /-- Quote a single argument for POSIX shells (matches Python {lit}`shlex.quote`).
     For every {lit}`xs : Array String`, {lit}`splitStrict (join xs) == .ok xs`. -/
-def quote (arg : String) : String :=
+public def quote (arg : String) : String :=
   appendQuoted "" arg
 
-private def joinLoop (argv : Array String) (i : Nat) (out : String) : String :=
+def joinLoop (argv : Array String) (i : Nat) (out : String) : String :=
   if h : i < argv.size then
     joinLoop argv (i + 1) (appendQuoted (out.push ' ') argv[i])
   else
@@ -250,7 +252,7 @@ termination_by argv.size - i
 
 /-- Join argv tokens into a POSIX-shell-safe command string (matches Python {lit}`shlex.join`).
     Round-trips cleanly through {name}`splitStrict`. -/
-def join (argv : Array String) : String :=
+public def join (argv : Array String) : String :=
   if h : argv.size = 0 then ""
   else if argv.size == 1 then quote argv[0]
   else joinLoop argv 1 (appendQuoted "" argv[0])

@@ -1,5 +1,7 @@
+module
+
 import Std.Data.HashMap
-import Process.Types
+public import Process.Types
 import Process.FS
 
 /-!
@@ -12,17 +14,17 @@ locating executables on {lit}`PATH` without dereferencing symlinks.
 namespace Process.Env
 
 /-- {lean}`true` when {name}`key` is a valid POSIX environment variable name (non-empty, no {lit}`=` or NUL). -/
-def isValidKey (key : String) : Bool :=
+public def isValidKey (key : String) : Bool :=
   !key.isEmpty && !key.contains '=' && !key.contains '\x00'
 
 /-- {lean}`true` when {name}`val` is a valid POSIX environment variable value (no NUL). -/
-def isValidValue (val : String) : Bool :=
+public def isValidValue (val : String) : Bool :=
   !val.contains '\x00'
 
 /-- Encode an {name}`EnvPolicy` (plus optional phase-timing fd env var set to {lean}`"3"`) for {lit}`lean_process_exec`.
     Fails closed with {name}`Except.error` if any key or value is invalid (empty, contains {lit}`=` in key, or NUL).
     Returns {lit}`(encodedEntries, isClear)`. -/
-def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
+public def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
     Except String (Array String × Bool) := do
   if let some ev := timingEnvVar? then
     if !isValidKey ev then
@@ -36,7 +38,7 @@ def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
       map := map.insert k v
     if let some ev := timingEnvVar? then
       map := map.insert ev "3"
-    let mut out : Array String := Array.mkEmpty map.size
+    let mut out : Array String := Array.emptyWithCapacity map.size
     for (k, v) in map do
       out := out.push s!"{k}={v}"
     return (out, true)
@@ -51,7 +53,7 @@ def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
       map := map.insert ev (some "3")
     if map.isEmpty then
       return (#[], false)
-    let mut out : Array String := Array.mkEmpty map.size
+    let mut out : Array String := Array.emptyWithCapacity map.size
     for (k, v?) in map do
       match v? with
       | some v => out := out.push s!"{k}={v}"
@@ -60,7 +62,7 @@ def encodeForExec (policy : EnvPolicy) (timingEnvVar? : Option String := none) :
 
 /-- Encode an {name}`EnvPolicy` for {name}`IO.Process.SpawnArgs`, returning {lit}`(inheritEnv, envOverrides)`.
     Fails closed on invalid keys or NUL-containing values. -/
-def encodeForSpawn (policy : EnvPolicy) :
+public def encodeForSpawn (policy : EnvPolicy) :
     Except String (Bool × Array (String × Option String)) := do
   match policy with
   | .clear vars =>
@@ -69,7 +71,7 @@ def encodeForSpawn (policy : EnvPolicy) :
       if !isValidKey k then throw s!"invalid environment variable name '{k}'"
       if !isValidValue v then throw s!"invalid environment variable value for '{k}' (contains NUL)"
       map := map.insert k v
-    let mut out : Array (String × Option String) := Array.mkEmpty map.size
+    let mut out : Array (String × Option String) := Array.emptyWithCapacity map.size
     for (k, v) in map do
       out := out.push (k, some v)
     return (false, out)
@@ -80,22 +82,20 @@ def encodeForSpawn (policy : EnvPolicy) :
       if let some v := v? then
         if !isValidValue v then throw s!"invalid environment variable value for '{k}' (contains NUL)"
       map := map.insert k v?
-    let mut out : Array (String × Option String) := Array.mkEmpty map.size
+    let mut out : Array (String × Option String) := Array.emptyWithCapacity map.size
     for (k, v?) in map do
       out := out.push (k, v?)
     return (true, out)
 
-private partial def stripTrailingSlash (s : String) : String :=
-  if s.length > 1 && s.endsWith "/" then
-    stripTrailingSlash (s.dropEnd 1).toString
-  else
-    s
+def stripTrailingSlash (s : String) : String :=
+  let trimmed := s.dropEndWhile (· == '/')
+  if trimmed.isEmpty && !s.isEmpty then "/" else trimmed.copy
 
-private partial def stripLeadingDotSlash (s : String) : String :=
-  if s.startsWith "./" then
-    stripLeadingDotSlash (s.drop 2).toString
-  else
-    s
+def stripLeadingDotSlash (s : String) : String := Id.run do
+  let mut sl := s.toSlice
+  while let some rest := sl.dropPrefix? "./" do
+    sl := rest
+  return sl.copy
 
 /-- Locate an executable {name}`cmd` in {lit}`PATH` (or custom {name}`path?`).
 * If {name}`cmd` contains {lit}`/`, checks {name}`Process.FS.isExecutable` directly without searching {lit}`PATH` and returns
@@ -105,7 +105,7 @@ private partial def stripLeadingDotSlash (s : String) : String :=
   inside a non-empty {lit}`PATH` as {lit}`.`).
 * Relative {lit}`PATH` entries are resolved against {name}`IO.currentDir` without dereferencing symlinks
   (preserving virtualenv / multi-call binary names such as {lit}`.venv/bin/python`). -/
-def findInPath (cmd : String) (path? : Option String := none) : IO (Option System.FilePath) := do
+public def findInPath (cmd : String) (path? : Option String := none) : IO (Option System.FilePath) := do
   if cmd.isEmpty || cmd.contains '\x00' then
     return none
   if cmd.contains '/' then

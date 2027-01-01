@@ -1,3 +1,5 @@
+module
+
 import Process
 
 open Process
@@ -19,12 +21,12 @@ When {lit}`MEL_TIMING_FD` (or {lit}`PROCESS_TIMING_FD`) is set in the environmen
 and {name}`Process.PhaseTimingConfig` can isolate steady-state latency cleanly.
 -/
 
-private def openTimingHandle? : IO (Option IO.FS.Handle) := do
+def openTimingHandle? : IO (Option IO.FS.Handle) := do
   let fdStr? ← match ← IO.getEnv "MEL_TIMING_FD" with
     | some s => pure (some s)
     | none   => IO.getEnv "PROCESS_TIMING_FD"
   let some fdStr := fdStr? | return none
-  let trimmed := fdStr.trimAscii.toString
+  let trimmed := fdStr.trimAscii.copy
   if trimmed.isEmpty || !trimmed.all Char.isDigit then return none
   for pfx in #["/dev/fd/", "/proc/self/fd/"] do
     match ← (IO.FS.Handle.mk ⟨pfx ++ trimmed⟩ .append).toBaseIO with
@@ -32,14 +34,14 @@ private def openTimingHandle? : IO (Option IO.FS.Handle) := do
     | .error _ => continue
   return none
 
-private def emitTimingSignal (h? : Option IO.FS.Handle) (msg : String) : IO Unit := do
+def emitTimingSignal (h? : Option IO.FS.Handle) (msg : String) : IO Unit := do
   if let some h := h? then
     try
       h.putStr msg
       h.flush
     catch _ => pure ()
 
-private def benchArgv (n : Nat) : IO UInt32 := do
+def benchArgv (n : Nat) : IO UInt32 := do
   let templates : Array (Array String) := #[
     #["/usr/bin/env", "FOO=bar baz", "python3", "-c", "print('hello world')"],
     #["git", "-c", "core.fsmonitor=false", "commit", "-m", "fix: handle \"quotes\" & 'apostrophes'"],
@@ -47,7 +49,7 @@ private def benchArgv (n : Nat) : IO UInt32 := do
   ]
   let mut totalTokens : Nat := 0
   let mut totalChars : Nat := 0
-  for i in [0:n] do
+  for i in 0...<n do
     let xs := templates[i % templates.size]!
     let joined := Argv.join xs
     match Argv.splitStrict joined with
@@ -60,9 +62,9 @@ private def benchArgv (n : Nat) : IO UInt32 := do
   IO.println s!"argv n={n} tokens={totalTokens} chars={totalChars}"
   return 0
 
-private def benchExecEcho (n : Nat) : IO UInt32 := do
+def benchExecEcho (n : Nat) : IO UInt32 := do
   let mut totalBytes : Nat := 0
-  for _ in [0:n] do
+  for _ in 0...<n do
     let r ← Process.exec "/bin/echo" #["lean-process-bench"] { timeoutMs := some 5000 }
     if !r.succeeded then
       IO.eprintln s!"error: exec failed {r.errSummary}"
@@ -71,7 +73,7 @@ private def benchExecEcho (n : Nat) : IO UInt32 := do
   IO.println s!"exec-echo n={n} bytes={totalBytes}"
   return 0
 
-private def benchExecPipe (n : Nat) : IO UInt32 := do
+def benchExecPipe (n : Nat) : IO UInt32 := do
   let payload := ByteArray.mk (Array.replicate (32 * 1024) 0x62)
   let envOvs : Array (String × Option String) := #[
     ("PROC_BENCH_A", some "alpha"),
@@ -85,7 +87,7 @@ private def benchExecPipe (n : Nat) : IO UInt32 := do
     timeoutMs := some 5000
   }
   let mut totalBytes : Nat := 0
-  for _ in [0:n] do
+  for _ in 0...<n do
     let r ← Process.exec "/bin/cat" #[] opts
     if !r.succeeded || r.stdoutBytes.size != payload.size then
       IO.eprintln s!"error: exec-pipe failed {r.errSummary}"
@@ -94,7 +96,7 @@ private def benchExecPipe (n : Nat) : IO UInt32 := do
   IO.println s!"exec-pipe n={n} bytes={totalBytes}"
   return 0
 
-private def benchWorkerIpc (n : Nat) : IO UInt32 := do
+def benchWorkerIpc (n : Nat) : IO UInt32 := do
   let timing? ← openTimingHandle?
   let payload := "{\"cmd\":\"ping\",\"payload\":\"lean-process-ipc-benchmark-frame-0123456789\"}"
   let res ← Worker.withWorker #["/bin/cat"] (graceMs := 2000) fun w => do
@@ -106,7 +108,7 @@ private def benchWorkerIpc (n : Nat) : IO UInt32 := do
     | other   => throw <| IO.userError s!"unexpected worker warmup readLine: {repr other}"
     emitTimingSignal timing? "READY\n"
     let mut bytes : Nat := 0
-    for _ in [0:n] do
+    for _ in 0...<n do
       if !(← w.writeLine payload (some 5000)) then
         throw <| IO.userError "worker writeLine failed"
       match ← w.readLine (some 5000) with
@@ -122,7 +124,7 @@ private def benchWorkerIpc (n : Nat) : IO UInt32 := do
     IO.eprintln s!"error: {e}"
     return 1
 
-private def benchAtomicFs (n : Nat) : IO UInt32 := do
+def benchAtomicFs (n : Nat) : IO UInt32 := do
   let timing? ← openTimingHandle?
   let payload := ByteArray.mk (Array.replicate 2048 0x61)
   IO.FS.withTempDir fun rawDir => do
@@ -131,7 +133,7 @@ private def benchAtomicFs (n : Nat) : IO UInt32 := do
     let targetPath := dir / "state.bin"
     emitTimingSignal timing? "READY\n"
     let mut okCount : Nat := 0
-    for _ in [0:n] do
+    for _ in 0...<n do
       let step ← Lock.withExclusive lockPath do
         FS.writeFileAtomic targetPath payload (overwrite := true)
       match step with
@@ -146,7 +148,7 @@ private def benchAtomicFs (n : Nat) : IO UInt32 := do
     IO.println s!"atomic-fs n={n} writes={okCount}"
     return 0
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   match args with
   | ["argv", nStr] =>
     match nStr.toNat? with

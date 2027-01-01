@@ -1,3 +1,5 @@
+module
+
 /-!
 # Core Process Types ({lit}`Process.Types`)
 
@@ -5,6 +7,9 @@ Configuration types ({lit}`EnvPolicy`, {lit}`Stdin`, {lit}`StdoutTarget`, {lit}`
 {lit}`PhaseTimingConfig`, {lit}`ExecOptions`), the fluent {lit}`Command` builder, and outcome types
 ({lit}`ExitStatus`, {lit}`PhaseTiming`, {lit}`ResourceUsage`, {lit}`ExecResult`, {lit}`ExecError`).
 -/
+
+public section
+
 namespace Process
 
 /-- Process environment policy for spawned children.
@@ -397,11 +402,11 @@ def ExecResult.stderr? (r : ExecResult) : Option String :=
 
 /-- Lossy UTF-8 stdout with leading and trailing ASCII whitespace trimmed. -/
 def ExecResult.stdoutTrimmed (r : ExecResult) : String :=
-  r.stdout.trimAscii.toString
+  r.stdout.trimAscii.copy
 
 /-- Lossy UTF-8 stderr with leading and trailing ASCII whitespace trimmed. -/
 def ExecResult.stderrTrimmed (r : ExecResult) : String :=
-  r.stderr.trimAscii.toString
+  r.stderr.trimAscii.copy
 
 /-- Steady-state wall time when {lit}`READY\n` was observed on the phase-timing pipe, else full {name}`ExecResult.wallNs`. -/
 def ExecResult.effectiveWallNs (r : ExecResult) : Nat :=
@@ -427,9 +432,9 @@ def ExecResult.pCoreShareBps (r : ExecResult) : Option Nat :=
 def ExecResult.errSummary (r : ExecResult) : String :=
   let clip (s : String) (cap : Nat) : String :=
     if s.length <= cap then s
-    else "...\n" ++ (s.drop (s.length - cap)).toString
-  let e := r.stderr.trimAscii.toString
-  let o := r.stdout.trimAscii.toString
+    else "...\n" ++ (s.drop (s.length - cap)).copy
+  let e := r.stderr.trimAscii.copy
+  let o := r.stdout.trimAscii.copy
   let out :=
     if !e.isEmpty && !o.isEmpty then s!"{clip e 1000}\n[stdout]\n{clip o 1000}"
     else if !e.isEmpty then clip e 2000
@@ -469,3 +474,5 @@ def ExecResult.check (r : ExecResult) : Except ExecError ExecResult :=
     else .error (.nonZeroExit r.status r)
 
 end Process
+
+end

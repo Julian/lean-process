@@ -1,4 +1,6 @@
-import Process.Types
+module
+
+public import Process.Types
 import Process.Env
 
 /-!
@@ -9,31 +11,31 @@ along with live {lit}`proc_pid_rusage` telemetry and opt-in Apple Silicon P-core
 -/
 namespace Process
 
-private structure ExecWire where
+structure ExecWire where
   ints   : Array Int
   nats   : Array Nat
   stdout : ByteArray
   stderr : ByteArray
 
 @[extern "lean_process_prepare_pcores"]
-private opaque preparePCores (promote : Bool) : IO Bool
+opaque preparePCores (promote : Bool) : IO Bool
 
 /-- Return {lean}`true` on heterogeneous Apple Silicon hosts ({lit}`hw.nperflevels > 1`), without altering
     parent process QoS. Also ensures {lit}`SIGPIPE` is ignored process-wide. -/
-def hasHeterogeneousCores : IO Bool :=
+public def hasHeterogeneousCores : IO Bool :=
   preparePCores false
 
 /-- Promote the current process/thread to Apple Silicon Performance cores (no-op on non-macOS)
     and return whether the host has heterogeneous cores. -/
-def promoteToPCores : IO Bool :=
+public def promoteToPCores : IO Bool :=
   preparePCores true
 
 @[extern "lean_process_pid_rusage"]
-private opaque pidRusageRaw (pid : UInt32) : IO (Array Nat)
+opaque pidRusageRaw (pid : UInt32) : IO (Array Nat)
 
 /-- Query live resource usage telemetry for {name}`pid` (populated on macOS via {lit}`proc_pid_rusage`;
     returns empty zeros on non-macOS or inaccessible PIDs). -/
-def pidUsage (pid : UInt32) : IO ResourceUsage := do
+public def pidUsage (pid : UInt32) : IO ResourceUsage := do
   let a ← pidRusageRaw pid
   let inst := a[3]?.getD 0
   let cyc  := a[4]?.getD 0
@@ -49,7 +51,7 @@ def pidUsage (pid : UInt32) : IO ResourceUsage := do
   }
 
 @[extern "lean_process_exec"]
-private opaque execRaw
+opaque execRaw
     (argv : @& Array String)
     (paths : @& Array String)
     (env : @& Array String)
@@ -61,12 +63,12 @@ private opaque execRaw
     (maxStderrBytes : UInt64)
     (minStackBytes : UInt64) : IO ExecWire
 
-private def einval : Int := 22
+def einval : Int := 22
 
-private def clampUInt64 (n : Nat) : UInt64 :=
+def clampUInt64 (n : Nat) : UInt64 :=
   (min n (UInt64.size - 1)).toUInt64
 
-private def mkInvalidResult (errno : Int) (detail : String := "") : ExecResult :=
+def mkInvalidResult (errno : Int) (detail : String := "") : ExecResult :=
   { status := .spawnFailed errno
     timedOut := false
     wallNs := 0
@@ -77,7 +79,7 @@ private def mkInvalidResult (errno : Int) (detail : String := "") : ExecResult :
     stdoutBytes := ByteArray.empty
     stderrBytes := detail.toUTF8 }
 
-private def decodeWire (w : ExecWire) : ExecResult :=
+def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0
   let gn (i : Nat) : Nat := w.nats[i]?.getD 0
   let exitKind := gi 0
@@ -123,7 +125,7 @@ private def decodeWire (w : ExecWire) : ExecResult :=
   }
 
 /-- Execute an argv array with full {name}`ExecOptions` (never throws on spawn error, timeout, or non-zero exit). -/
-def execArgv (argv : Array String) (opts : ExecOptions := {}) : IO ExecResult := do
+public def execArgv (argv : Array String) (opts : ExecOptions := {}) : IO ExecResult := do
   if argv.isEmpty then
     return mkInvalidResult einval "argv must be non-empty"
   let timingEnvVar? := opts.phaseTiming.map (·.envVar)
@@ -170,21 +172,21 @@ def execArgv (argv : Array String) (opts : ExecOptions := {}) : IO ExecResult :=
   return decodeWire wire
 
 /-- Execute a {name}`Command` (never throws on spawn error, timeout, or non-zero exit). -/
-def Command.exec (c : Command) : IO ExecResult :=
+public def Command.exec (c : Command) : IO ExecResult :=
   execArgv c.toArgv c.toExecOptions
 
 /-- Execute a {name}`Command` and check that it exited with status {lean}`0` without timing out. -/
-def Command.run (c : Command) : IO (Except ExecError ExecResult) :=
+public def Command.run (c : Command) : IO (Except ExecError ExecResult) :=
   return (← c.exec).check
 
 /-- Execute a {name}`Command` with inherited stdin/stdout/stderr and return its {name}`ExitStatus`
     (equivalent to Rust's {lit}`Command::status`). -/
-def Command.status (c : Command) : IO ExitStatus :=
+public def Command.status (c : Command) : IO ExitStatus :=
   return (← c.withInheritStdio.exec).status
 
 /-- Execute a {name}`Command` and return captured stdout as a {name}`String`, throwing {name}`IO.userError` on failure.
     Ensures stdout is captured if not already configured with {name}`StdoutTarget.capture`. -/
-def Command.output (c : Command) : IO String := do
+public def Command.output (c : Command) : IO String := do
   let c' := match c.stdout with
     | .capture _ => c
     | _          => c.withStdout .capture
@@ -194,7 +196,7 @@ def Command.output (c : Command) : IO String := do
 
 /-- Execute a {name}`Command` and return captured stdout as raw {name}`ByteArray`, throwing {name}`IO.userError` on failure.
     Ensures stdout is captured if not already configured with {name}`StdoutTarget.capture`. -/
-def Command.outputBytes (c : Command) : IO ByteArray := do
+public def Command.outputBytes (c : Command) : IO ByteArray := do
   let c' := match c.stdout with
     | .capture _ => c
     | _          => c.withStdout .capture
@@ -203,24 +205,24 @@ def Command.outputBytes (c : Command) : IO ByteArray := do
   | .error e => throw <| IO.userError (toString e)
 
 /-- Top-level convenience: execute {name}`cmd` with {name}`args` and {name}`opts`, returning {name}`ExecResult`. -/
-def exec (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ExecResult :=
+public def exec (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ExecResult :=
   execArgv (#[cmd] ++ args) opts
 
 /-- Top-level convenience: execute {name}`cmd` and check for clean exit {lean}`0`. -/
-def run (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) :
+public def run (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) :
     IO (Except ExecError ExecResult) :=
   return (← exec cmd args opts).check
 
 /-- Top-level convenience: execute {name}`cmd` and return stdout as {name}`String`, throwing {name}`IO.Error` on failure. -/
-def output (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO String :=
+public def output (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO String :=
   ({ opts with cmd, args } : Command).output
 
 /-- Top-level convenience: execute {name}`cmd` and return stdout as raw {name}`ByteArray`, throwing {name}`IO.Error` on failure. -/
-def outputBytes (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ByteArray :=
+public def outputBytes (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ByteArray :=
   ({ opts with cmd, args } : Command).outputBytes
 
 /-- Top-level convenience: execute {name}`cmd` with inherited stdio and return its {name}`ExitStatus`. -/
-def status (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ExitStatus :=
+public def status (cmd : String) (args : Array String := #[]) (opts : ExecOptions := {}) : IO ExitStatus :=
   ({ opts with cmd, args } : Command).status
 
 end Process

@@ -1,10 +1,12 @@
-import Process.Types
-import Process.Argv
-import Process.FS
-import Process.Env
-import Process.Exec
-import Process.Worker
-import Process.Lock
+module
+
+public import Process.Types
+public import Process.Argv
+public import Process.FS
+public import Process.Env
+public import Process.Exec
+public import Process.Worker
+public import Process.Lock
 
 /-!
 # {lit}`process` ({lit}`lean-process`)

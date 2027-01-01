@@ -1,3 +1,5 @@
+module
+
 /-!
 # POSIX Filesystem Safety Utilities ({lit}`Process.FS`)
 
@@ -7,21 +9,21 @@ executable checks, and Copy-on-Write clone preflight detection.
 namespace Process.FS
 
 /-- Inspect file type via {lit}`lstat` without following symlinks (detects dangling symlinks). -/
-def lstatType? (path : System.FilePath) : BaseIO (Option IO.FS.FileType) := do
+public def lstatType? (path : System.FilePath) : BaseIO (Option IO.FS.FileType) := do
   match ← path.symlinkMetadata.toBaseIO with
   | .ok m    => return some m.type
   | .error _ => return none
 
 @[extern "lean_process_is_executable"]
-private opaque isExecutableRaw (path : @& String) : IO Bool
+opaque isExecutableRaw (path : @& String) : IO Bool
 
 /-- Return {lean}`true` iff {name}`path` resolves to a regular file with at least one execute bit set
     that is executable by the current user ({lit}`X_OK`). Symlinks to regular executables return {lean}`true`. -/
-def isExecutable (path : System.FilePath) : IO Bool :=
+public def isExecutable (path : System.FilePath) : IO Bool :=
   isExecutableRaw path.toString
 
 @[extern "lean_process_unlink_symlink_safe"]
-private opaque unlinkSymlinkSafeRaw (root : @& String) (components : @& Array String)
+opaque unlinkSymlinkSafeRaw (root : @& String) (components : @& Array String)
     (unlockParents : Bool) : IO Bool
 
 /-- Unlink a symlink at relative path {name}`relPath` under {name}`root` using {lit}`O_DIRECTORY | O_NOFOLLOW`
@@ -33,7 +35,7 @@ private opaque unlinkSymlinkSafeRaw (root : @& String) (components : @& Array St
     Note: POSIX has no {lit}`AT_SYMLINK_ONLY` flag for {lit}`unlinkat`, so a concurrent writer with access to
     the leaf's parent directory can still race between {lit}`fstatat(..., AT_SYMLINK_NOFOLLOW)` and
     {lit}`unlinkat`; parent-directory traversal escape is strictly prevented. -/
-def unlinkSymlinkSafe (root : System.FilePath) (relPath : String)
+public def unlinkSymlinkSafe (root : System.FilePath) (relPath : String)
     (unlockParents : Bool := false) : IO Bool := do
   let rootStr := root.toString
   if rootStr.isEmpty || rootStr.contains '\x00' || (rootStr.length > 1 && rootStr.endsWith "/") then
@@ -46,7 +48,7 @@ def unlinkSymlinkSafe (root : System.FilePath) (relPath : String)
   unlinkSymlinkSafeRaw rootStr parts.toArray unlockParents
 
 @[extern "lean_process_chmod_tree_nofollow"]
-private opaque chmodTreeNoFollowRaw (root : @& String) (dirAddBits : UInt32) (fileAddBits : UInt32) : IO Bool
+opaque chmodTreeNoFollowRaw (root : @& String) (dirAddBits : UInt32) (fileAddBits : UInt32) : IO Bool
 
 /-- Recursively add POSIX mode bits ({name}`dirAddBits` for directories, {name}`fileAddBits` for regular files)
     inside {name}`root` without ever following or chmodding symlinks.
@@ -54,20 +56,20 @@ private opaque chmodTreeNoFollowRaw (root : @& String) (dirAddBits : UInt32) (fi
     Returns {lean}`true` when {name}`root` does not exist ({lit}`ENOENT`, idempotent cleanup), and {lean}`false` if {name}`root`
     is invalid, has a trailing {lit}`/`, is a symlink, exceeds the max recursion depth ({lean}`128`, holding
     up to {lit}`depth + 1` open directory fds), or encounters a permission/I/O error. -/
-def chmodTreeNoFollow (root : System.FilePath)
+public def chmodTreeNoFollow (root : System.FilePath)
     (dirAddBits : UInt32 := 0o700) (fileAddBits : UInt32 := 0o600) : IO Bool :=
   chmodTreeNoFollowRaw root.toString dirAddBits fileAddBits
 
 @[extern "lean_process_supports_cow_clone"]
-private opaque supportsCowCloneRaw (srcDir : @& String) (dstParent : @& String) : IO Bool
+opaque supportsCowCloneRaw (srcDir : @& String) (dstParent : @& String) : IO Bool
 
 /-- O(1) preflight check that {name}`srcDir` and {name}`dstParent` reside on the same filesystem and that the
     filesystem supports Copy-on-Write clones (APFS {lit}`VOL_CAP_INT_CLONE` on macOS, {lit}`FICLONE` on Linux). -/
-def supportsCowClone (srcDir dstParent : System.FilePath) : IO Bool :=
+public def supportsCowClone (srcDir dstParent : System.FilePath) : IO Bool :=
   supportsCowCloneRaw srcDir.toString dstParent.toString
 
 /-- Outcome of an atomic file write via {lit}`writeFileAtomic` or {lit}`writeFileAtomicInDir`. -/
-inductive AtomicWriteResult where
+public inductive AtomicWriteResult where
   /-- File was written and atomically published to the destination path. -/
   | ok
   /-- Destination regular file already existed and {lit}`overwrite` was {lean}`false`. -/
@@ -78,16 +80,14 @@ inductive AtomicWriteResult where
   | ioError (msg : String)
   deriving Repr, BEq
 
-instance : Inhabited AtomicWriteResult := ⟨.ioError ""⟩
+public instance : Inhabited AtomicWriteResult := ⟨.ioError ""⟩
 
-private def joinDirChild (dir : System.FilePath) (name : String) : System.FilePath :=
+def joinDirChild (dir : System.FilePath) (name : String) : System.FilePath :=
   if dir.toString == "/" then ⟨"/" ++ name⟩ else dir / name
 
-private partial def stripRedundantTrailingSlash (s : String) : String :=
-  if s.length > 1 && s.endsWith "/" then
-    stripRedundantTrailingSlash (s.dropEnd 1).toString
-  else
-    s
+def stripRedundantTrailingSlash (s : String) : String :=
+  let trimmed := s.dropEndWhile (· == '/')
+  if trimmed.isEmpty && !s.isEmpty then "/" else trimmed.copy
 
 /-- Atomically write {name}`content` to {lean}`dir / fileName`, refusing symlinked parent directories,
     non-regular targets (symlinks, dangling symlinks, directories), and path separators in {name}`fileName`.
@@ -95,7 +95,7 @@ private partial def stripRedundantTrailingSlash (s : String) : String :=
     {name}`IO.FS.renameIfNew` fallback when hard links are disallowed).
     {name}`accessRights?` (default owner {lit}`0o600`) is applied best-effort to the temporary file before
     publication (ignored if the underlying filesystem does not support POSIX {lit}`chmod`). -/
-def writeFileAtomicInDir (dir : System.FilePath) (fileName : String) (content : ByteArray)
+public def writeFileAtomicInDir (dir : System.FilePath) (fileName : String) (content : ByteArray)
     (overwrite : Bool := false)
     (accessRights? : Option IO.FileRight := some { user := { read := true, write := true } }) :
     IO AtomicWriteResult := do
@@ -124,7 +124,7 @@ def writeFileAtomicInDir (dir : System.FilePath) (fileName : String) (content : 
   let pid ← IO.Process.getPID
   let mut tmpPath? : Option System.FilePath := none
   let mut createErr? : Option String := none
-  for attempt in [0:32] do
+  for attempt in 0...<32 do
     let ns ← IO.monoNanosNow
     let longName := s!".{fileName}.{pid}.{ns}.{attempt}.tmp"
     let tmpName :=
@@ -195,7 +195,7 @@ def writeFileAtomicInDir (dir : System.FilePath) (fileName : String) (content : 
     Rejects empty paths, trailing {lit}`/`, {lit}`.`, {lit}`..`, symlinked parent directories, and non-regular targets.
     Normalizes redundant internal slashes on the parent directory (e.g. {lit}`System.FilePath.mk tmpDir / "f"`
     when {lit}`$TMPDIR` ends with {lit}`/`). -/
-def writeFileAtomic (path : System.FilePath) (content : ByteArray)
+public def writeFileAtomic (path : System.FilePath) (content : ByteArray)
     (overwrite : Bool := false)
     (accessRights? : Option IO.FileRight := some { user := { read := true, write := true } }) :
     IO AtomicWriteResult := do

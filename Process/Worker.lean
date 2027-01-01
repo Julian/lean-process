@@ -1,7 +1,9 @@
+module
+
 import Std.Sync.Channel
 import Std.Sync.Mutex
 import Std.Internal.UV.Timer
-import Process.Types
+public import Process.Types
 import Process.Env
 import Process.Exec
 
@@ -15,7 +17,7 @@ shutdown with process-group orphan cleanup.
 namespace Process.Worker
 
 /-- Outcome of reading a single newline-delimited line from a persistent worker's stdout. -/
-inductive ReadLine where
+public inductive ReadLine where
   /-- Complete decoded line (trailing {lit}`\r\n` or {lit}`\n` stripped). -/
   | line (text : String)
   /-- Worker stdout reached EOF or the handle has been closed. -/
@@ -26,10 +28,10 @@ inductive ReadLine where
   | lineTooLong
   deriving Repr, BEq
 
-instance : Inhabited ReadLine := ⟨.eof⟩
+public instance : Inhabited ReadLine := ⟨.eof⟩
 
 /-- Configuration options for spawning a persistent bidirectional worker process. -/
-structure Options where
+public structure Options where
   /-- Optional working directory for the worker ({name}`Option.none` inherits parent CWD). -/
   cwd            : Option System.FilePath := none
   /-- Environment variable policy for the worker process. -/
@@ -56,7 +58,7 @@ structure Options where
     distinguishing explicit high exit codes ({lit}`129..255`) from signal termination.
     {lit}`rawExitCode` preserves the shell-style encoding ({lit}`0..255` on normal exit,
     {lit}`128 + sig` on signal termination). -/
-structure CloseResult where
+public structure CloseResult where
   /-- Decoded {name}`ExitStatus` from POSIX {lit}`waitpid(2)`. -/
   status      : ExitStatus
   /-- Shell-style exit code ({lit}`0..255` on normal exit, {lit}`128 + sig` on signal termination). -/
@@ -66,25 +68,25 @@ structure CloseResult where
   deriving Repr, BEq, Inhabited
 
 /-- Signed exit-code view (delegates to {name}`ExitStatus.toInt`). -/
-def CloseResult.exitCode (r : CloseResult) : Int :=
+public def CloseResult.exitCode (r : CloseResult) : Int :=
   r.status.toInt
 
 /-- Lossy UTF-8 view of the captured trailing stderr bytes. -/
-def CloseResult.stderr (r : CloseResult) : String :=
+public def CloseResult.stderr (r : CloseResult) : String :=
   String.fromUTF8Lossy r.stderrBytes
 
 /-- {lean}`true` iff the worker exited normally with status {lit}`0`. -/
-def CloseResult.succeeded (r : CloseResult) : Bool :=
+public def CloseResult.succeeded (r : CloseResult) : Bool :=
   r.status == .exited 0
 
-private def clampUInt64 (n : Nat) : UInt64 :=
+def clampUInt64 (n : Nat) : UInt64 :=
   (min n (UInt64.size - 1)).toUInt64
 
-private opaque WorkerProcPointed : NonemptyType
-private def WorkerProc : Type := WorkerProcPointed.type
+opaque WorkerProcPointed : NonemptyType
+def WorkerProc : Type := WorkerProcPointed.type
 
 @[extern "lean_process_worker_spawn"]
-private opaque workerSpawnRaw
+opaque workerSpawnRaw
     (argv : @& Array String)
     (cwd : @& String)
     (env : @& Array String)
@@ -93,24 +95,24 @@ private opaque workerSpawnRaw
     (minStackBytes : UInt64) : IO WorkerProc
 
 @[extern "lean_process_worker_pid"]
-private opaque workerPidRaw (proc : @& WorkerProc) : BaseIO UInt32
+opaque workerPidRaw (proc : @& WorkerProc) : BaseIO UInt32
 
 @[extern "lean_process_worker_write"]
-private opaque workerWriteRaw (proc : @& WorkerProc) (data : @& ByteArray) (appendNl : UInt8) : BaseIO Bool
+opaque workerWriteRaw (proc : @& WorkerProc) (data : @& ByteArray) (appendNl : UInt8) : BaseIO Bool
 
 @[extern "lean_process_worker_read"]
-private opaque workerReadRaw (proc : @& WorkerProc) (isStderr : UInt8) (maxBytes : UInt32) : BaseIO ByteArray
+opaque workerReadRaw (proc : @& WorkerProc) (isStderr : UInt8) (maxBytes : UInt32) : BaseIO ByteArray
 
 @[extern "lean_process_worker_close_fd"]
-private opaque workerCloseFdRaw (proc : @& WorkerProc) (which : UInt8) : BaseIO Unit
+opaque workerCloseFdRaw (proc : @& WorkerProc) (which : UInt8) : BaseIO Unit
 
 @[extern "lean_process_worker_kill"]
-private opaque workerKillRaw (proc : @& WorkerProc) (force : UInt8) : BaseIO Unit
+opaque workerKillRaw (proc : @& WorkerProc) (force : UInt8) : BaseIO Unit
 
 @[extern "lean_process_worker_wait"]
-private opaque workerWaitRaw (proc : @& WorkerProc) : BaseIO UInt64
+opaque workerWaitRaw (proc : @& WorkerProc) : BaseIO UInt64
 
-private def decodeWaitPacked (packed : UInt64) : ExitStatus × UInt32 :=
+def decodeWaitPacked (packed : UInt64) : ExitStatus × UInt32 :=
   let kind := (packed >>> 32).toNat
   let val  := (packed &&& 0xffffffff).toNat
   if kind == 0 then (.exited (UInt8.ofNat val), val.toUInt32)
@@ -119,7 +121,7 @@ private def decodeWaitPacked (packed : UInt64) : ExitStatus × UInt32 :=
 
 -- Wait for `t` to finish within `timeoutMs` using a one-shot libuv timer (used for short timeouts
 -- and shutdown paths where we do not want to disturb or rely on the long-lived cached timer).
-private def waitTaskOneShot (t : Task α) (timeoutMs : Option Nat) : BaseIO (Option α) := do
+def waitTaskOneShot (t : Task α) (timeoutMs : Option Nat) : BaseIO (Option α) := do
   match timeoutMs with
   | none => return some (← IO.wait t)
   | some 0 =>
@@ -149,18 +151,18 @@ private def waitTaskOneShot (t : Task α) (timeoutMs : Option Nat) : BaseIO (Opt
 
 -- Pre-mapped sentinel tasks attached ONCE per cached timer so repeated `IO.waitAny` calls never
 -- allocate `Task.map` closures or grow `m_dependent_tasks` on long-lived workers.
-private structure CachedTimer where
+structure CachedTimer where
   timer            : Std.Internal.UV.Timer
   promise          : IO.Promise (Except IO.Error Unit)
   timeoutWriteTask : Task (Option Bool)
   timeoutReadTask  : Task (Option ReadLine)
   fireAtNs         : Nat
 
-private inductive WritePayload where
+inductive WritePayload where
   | bytes (data : ByteArray)
   | line  (text : String)
 
-private structure InQueueState where
+structure InQueueState where
   queue  : Array (WritePayload × IO.Promise Bool) := #[]
   head   : Nat := 0
   closed : Bool := false
@@ -169,7 +171,7 @@ private structure InQueueState where
     {lit}`POSIX_SPAWN_SETSID`), providing pre-exec {lit}`RLIMIT_STACK` boost ({name}`Options.minStackBytes`),
     optional Apple Silicon P-core QoS / {lit}`taskpolicy -a --`, process-group cleanup,
     continuous bounded tail stderr draining, and parent-enforced wall-clock IPC timeouts. -/
-structure Handle where private mk ::
+public structure Handle where private mk ::
   private proc           : WorkerProc
   private closedRef      : IO.Ref Bool
   private writeBrokenRef : IO.Ref Bool
@@ -185,7 +187,7 @@ structure Handle where private mk ::
   private outTask        : Task (Except IO.Error Unit)
   private errTask        : Task (Except IO.Error ByteArray)
 
-private def closeInQueue (inMu : Std.Mutex InQueueState) (inCv : Std.Condvar) : BaseIO Unit := do
+def closeInQueue (inMu : Std.Mutex InQueueState) (inCv : Std.Condvar) : BaseIO Unit := do
   let pending ← inMu.atomically do
     let st ← get
     let rem := st.queue.extract st.head st.queue.size
@@ -195,7 +197,7 @@ private def closeInQueue (inMu : Std.Mutex InQueueState) (inCv : Std.Condvar) : 
   for (_, done) in pending do
     done.resolve false
 
-private def Handle.stopCachedTimer (w : Handle) : BaseIO Unit := do
+def Handle.stopCachedTimer (w : Handle) : BaseIO Unit := do
   let old? ← w.timerMu.atomically do
     let cur ← get
     set (none : Option CachedTimer)
@@ -205,7 +207,7 @@ private def Handle.stopCachedTimer (w : Handle) : BaseIO Unit := do
 
 -- Obtain a cached timer firing at or before `deadlineNs`, creating/replacing it only when absent,
 -- already fired, or firing after `deadlineNs`.
-private def Handle.getCachedTimer (w : Handle) (deadlineNs remMs : Nat) : BaseIO (Option CachedTimer) := do
+def Handle.getCachedTimer (w : Handle) (deadlineNs remMs : Nat) : BaseIO (Option CachedTimer) := do
   let reused? ← w.timerMu.atomically do
     match ← get with
     | some ct =>
@@ -244,7 +246,7 @@ private def Handle.getCachedTimer (w : Handle) (deadlineNs remMs : Nat) : BaseIO
     return some ct
 
 -- Tail-recursive deadline wait for write completion (`Task (Option Bool)`), zero `Task.map` per call.
-private partial def Handle.waitWriteLoop (w : Handle) (t : Task (Option Bool))
+partial def Handle.waitWriteLoop (w : Handle) (t : Task (Option Bool))
     (deadlineNs remMs : Nat) : BaseIO (Option (Option Bool)) := do
   if ← IO.hasFinished t then
     return some t.get
@@ -265,7 +267,7 @@ private partial def Handle.waitWriteLoop (w : Handle) (t : Task (Option Bool))
       let nextRem := max 1 ((deadlineNs - now + 999999) / 1000000)
       w.waitWriteLoop t deadlineNs nextRem
 
-private def Handle.waitWrite (w : Handle) (t : Task (Option Bool)) (timeoutMs : Option Nat) :
+def Handle.waitWrite (w : Handle) (t : Task (Option Bool)) (timeoutMs : Option Nat) :
     BaseIO (Option (Option Bool)) := do
   match timeoutMs with
   | none => return some (← IO.wait t)
@@ -278,7 +280,7 @@ private def Handle.waitWrite (w : Handle) (t : Task (Option Bool)) (timeoutMs : 
     w.waitWriteLoop t (now + ms * 1000000) ms
 
 -- Tail-recursive deadline wait for line receipt (`Task (Option ReadLine)`), zero `Task.map` per call.
-private partial def Handle.waitReadLoop (w : Handle) (t : Task (Option ReadLine))
+partial def Handle.waitReadLoop (w : Handle) (t : Task (Option ReadLine))
     (deadlineNs remMs : Nat) : BaseIO (Option (Option ReadLine)) := do
   if ← IO.hasFinished t then
     return some t.get
@@ -299,7 +301,7 @@ private partial def Handle.waitReadLoop (w : Handle) (t : Task (Option ReadLine)
       w.waitReadLoop t deadlineNs nextRem
     | other => return some other
 
-private def Handle.waitRead (w : Handle) (t : Task (Option ReadLine)) (timeoutMs : Option Nat) :
+def Handle.waitRead (w : Handle) (t : Task (Option ReadLine)) (timeoutMs : Option Nat) :
     BaseIO (Option (Option ReadLine)) := do
   match timeoutMs with
   | none => return some (← IO.wait t)
@@ -311,13 +313,13 @@ private def Handle.waitRead (w : Handle) (t : Task (Option ReadLine)) (timeoutMs
     let now ← IO.monoNanosNow
     w.waitReadLoop t (now + ms * 1000000) ms
 
-private def trimTrailingCR (bs : ByteArray) : ByteArray := Id.run do
+def trimTrailingCR (bs : ByteArray) : ByteArray := Id.run do
   let mut n := bs.size
   while n > 0 && bs.get! (n - 1) == 0x0d do
     n := n - 1
   if n == bs.size then bs else bs.extract 0 n
 
-private def combineErrTail (maxBytes : Nat) (prev curr : ByteArray) : ByteArray :=
+def combineErrTail (maxBytes : Nat) (prev curr : ByteArray) : ByteArray :=
   if maxBytes == 0 then ByteArray.empty
   else
     let total := prev.size + curr.size
@@ -338,7 +340,7 @@ private def combineErrTail (maxBytes : Nat) (prev curr : ByteArray) : ByteArray 
       let out := prev.copySlice prevStart out 0 needPrev false
       curr.copySlice 0 out needPrev curr.size false
 
-private def updateErrTail (maxBytes : Nat) (prev curr chunk : ByteArray) : ByteArray × ByteArray :=
+def updateErrTail (maxBytes : Nat) (prev curr chunk : ByteArray) : ByteArray × ByteArray :=
   if maxBytes == 0 || chunk.isEmpty then (prev, curr)
   else if chunk.size >= maxBytes then
     (ByteArray.empty, chunk.extract (chunk.size - maxBytes) chunk.size)
@@ -349,7 +351,7 @@ private def updateErrTail (maxBytes : Nat) (prev curr chunk : ByteArray) : ByteA
     else
       (prev, curr')
 
-private def findByte (bs : ByteArray) (start : Nat) (target : UInt8) : Option Nat :=
+def findByte (bs : ByteArray) (start : Nat) (target : UInt8) : Option Nat :=
   let rec go (i : Nat) : Option Nat :=
     if h : i < bs.size then
       if bs[i]'h == target then some i
@@ -358,26 +360,26 @@ private def findByte (bs : ByteArray) (start : Nat) (target : UInt8) : Option Na
   termination_by bs.size - i
   go start
 
-private def appendSlice (dst src : ByteArray) (srcOff len : Nat) : ByteArray :=
+def appendSlice (dst src : ByteArray) (srcOff len : Nat) : ByteArray :=
   if len == 0 then dst
   else if dst.isEmpty then
     if srcOff == 0 && len == src.size then src else src.extract srcOff (srcOff + len)
   else
     src.copySlice srcOff dst dst.size len false
 
-private partial def drainPipeDiscard (proc : WorkerProc) (isStderr : UInt8) : IO Unit := do
+partial def drainPipeDiscard (proc : WorkerProc) (isStderr : UInt8) : IO Unit := do
   let chunk ← workerReadRaw proc isStderr 4096
   if !chunk.isEmpty then
     drainPipeDiscard proc isStderr
 
-private def sendOutItem (outCh : Std.CloseableChannel ReadLine) (item : ReadLine) : IO Bool := do
+def sendOutItem (outCh : Std.CloseableChannel ReadLine) (item : ReadLine) : IO Bool := do
   if ← outCh.trySend item then
     return true
   match ← IO.wait (← outCh.send item) with
   | .ok ()   => return true
   | .error _ => return false
 
-private partial def outReadLoop (proc : WorkerProc) (closedRef : IO.Ref Bool)
+partial def outReadLoop (proc : WorkerProc) (closedRef : IO.Ref Bool)
     (outCh : Std.CloseableChannel ReadLine) (maxLineBytes : Nat)
     (buf : ByteArray) (overCap : Bool) : IO Unit := do
   let chunk ← workerReadRaw proc 0 4096
@@ -441,7 +443,7 @@ private partial def outReadLoop (proc : WorkerProc) (closedRef : IO.Ref Bool)
   outReadLoop proc closedRef outCh maxLineBytes curBuf curOver
 
 /-- Spawn a persistent session-isolated worker process with line-framed stdout and bounded tail stderr. -/
-def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handle) := do
+public def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handle) := do
   if argv.isEmpty || argv[0]!.isEmpty then
     return .error "worker argv must be non-empty"
   for tok in argv do
@@ -550,17 +552,17 @@ def spawn (argv : Array String) (opts : Options := {}) : IO (Except String Handl
   }
 
 /-- Live child PID ({lit}`0` once closed). -/
-def Handle.pid (w : Handle) : BaseIO UInt32 := do
+public def Handle.pid (w : Handle) : BaseIO UInt32 := do
   if ← w.closedRef.get then return 0
   workerPidRaw w.proc
 
 /-- Query live resource telemetry for this worker (empty {name}`ResourceUsage` once closed or on non-macOS). -/
-def Handle.usage (w : Handle) : IO ResourceUsage := do
+public def Handle.usage (w : Handle) : IO ResourceUsage := do
   let p ← w.pid
   if p == 0 then return {}
   Process.pidUsage p
 
-private def Handle.writePayload (w : Handle) (payload : WritePayload) (timeoutMs : Option Nat) : IO Bool := do
+def Handle.writePayload (w : Handle) (payload : WritePayload) (timeoutMs : Option Nat) : IO Bool := do
   if (← w.closedRef.get) || (← w.writeBrokenRef.get) then return false
   if timeoutMs == some 0 then return false
   let done ← IO.Promise.new
@@ -584,18 +586,18 @@ private def Handle.writePayload (w : Handle) (payload : WritePayload) (timeoutMs
     and healthy. Passing {lean}`some 0` for {name}`timeoutMs` fails immediately ({lean}`false`) without enqueueing or
     poisoning the worker. A positive timeout that expires marks stdin broken so subsequent writes
     fail fast and {lit}`close` escalates immediately to {lit}`SIGKILL`. -/
-def Handle.writeBytes (w : Handle) (data : ByteArray) (timeoutMs : Option Nat := some 30000) : IO Bool := do
+public def Handle.writeBytes (w : Handle) (data : ByteArray) (timeoutMs : Option Nat := some 30000) : IO Bool := do
   let inClosed ← w.inMu.atomically do return (← get).closed
   if (← w.closedRef.get) || (← w.writeBrokenRef.get) || inClosed then return false
   if data.isEmpty then return true
   w.writePayload (.bytes data) timeoutMs
 
 /-- Write {name}`line` followed by {lit}`\n` to the worker's stdin and flush. -/
-def Handle.writeLine (w : Handle) (line : String) (timeoutMs : Option Nat := some 30000) : IO Bool :=
+public def Handle.writeLine (w : Handle) (line : String) (timeoutMs : Option Nat := some 30000) : IO Bool :=
   w.writePayload (.line line) timeoutMs
 
 /-- Read one newline-delimited line from the worker's stdout ({name}`Option.none` waits indefinitely; {lean}`some 0` polls without blocking). -/
-def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO ReadLine := do
+public def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO ReadLine := do
   if ← w.closedRef.get then
     return .eof
   let pending? ← w.pendingRecvMu.atomically do
@@ -637,7 +639,7 @@ def Handle.readLine (w : Handle) (timeoutMs : Option Nat := some 300000) : IO Re
     waits up to {name}`graceMs` before escalating to {lit}`SIGKILL` ({lean}`0` kills immediately),
     sweeps any orphaned same-session grandchildren with {lit}`kill(-pid, SIGKILL)` while the worker is still
     a zombie before reaping, and returns the captured tail stderr. -/
-def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false) : IO CloseResult := do
+public def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false) : IO CloseResult := do
   let claim ← w.closePromiseMu.atomically do
     match ← get with
     | some existing => return Sum.inr existing
@@ -682,7 +684,7 @@ def Handle.close (w : Handle) (graceMs : Nat := 2000) (sendTerm : Bool := false)
   return res
 
 /-- Immediately {lit}`SIGKILL` and reap the worker without waiting for {lit}`graceMs`. -/
-def Handle.abort (w : Handle) : IO CloseResult :=
+public def Handle.abort (w : Handle) : IO CloseResult :=
   w.close (graceMs := 0)
 
 /-- Scoped RAII bracket around a worker handle, polymorphic over any monad supporting
@@ -690,7 +692,7 @@ def Handle.abort (w : Handle) : IO CloseResult :=
     Calls {name}`Handle.close` with {name}`graceMs` and {name}`sendTerm` on normal return (idempotent if
     {name}`k` already called {name}`Handle.close` to inspect {name}`CloseResult`) and calls {name}`Handle.abort`
     on uncaught exception so unwinding never stalls waiting for a wedged worker. -/
-def withWorker [Monad m] [MonadFinally m] [MonadLiftT IO m]
+public def withWorker [Monad m] [MonadFinally m] [MonadLiftT IO m]
     (argv : Array String) (k : Handle → m α)
     (opts : Options := {}) (graceMs : Nat := 2000) (sendTerm : Bool := false) :
     m (Except String α) := do

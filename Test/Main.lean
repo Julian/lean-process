@@ -1,13 +1,15 @@
+module
+
 import Process
 
 open Process
 
-private def check (label : String) (cond : Bool) : IO Unit := do
+def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then
     throw <| IO.userError s!"FAILED: {label}"
   IO.println s!"[PASS] {label}"
 
-private def lstatMode? (path : System.FilePath) : IO (Option UInt32) := do
+def lstatMode? (path : System.FilePath) : IO (Option UInt32) := do
   let s := path.toString
   if s.isEmpty || s.contains '\x00' then return none
   let (cmd, args) :=
@@ -23,7 +25,7 @@ private def lstatMode? (path : System.FilePath) : IO (Option UInt32) := do
     acc := acc * 8 + UInt32.ofNat (c.toNat - '0'.toNat)
   return some (acc &&& 0o7777)
 
-private def testArgv : IO Unit := do
+def testArgv : IO Unit := do
   check "Argv.split handles quotes, escapes, CRLF whitespace, line continuation, and empty quoted tokens" (
     Argv.split "./bin --lit '{input}' --ok" == #["./bin", "--lit", "{input}", "--ok"] &&
     Argv.split "a '' \"\" b\r\nc\td" == #["a", "", "", "b", "c", "d"] &&
@@ -61,7 +63,7 @@ private def testArgv : IO Unit := do
       roundTripOk := false
   check "Argv.splitStrict (Argv.join xs) round-trips arbitrary and Unicode strings" roundTripOk
 
-private def testEnv : IO Unit := do
+def testEnv : IO Unit := do
   check "Env.isValidKey, isValidValue, encodeForExec, and encodeForSpawn validate and deduplicate" (
     Env.isValidKey "PATH" && !Env.isValidKey "" && !Env.isValidKey "A=B" && !Env.isValidKey "A\x00B" &&
     Env.isValidValue "" && Env.isValidValue "a=b" && !Env.isValidValue "a\x00b" &&
@@ -100,7 +102,7 @@ private def testEnv : IO Unit := do
       notFoundMissing.isNone
     )
 
-private def testExecCore : IO Unit := do
+def testExecCore : IO Unit := do
   -- Default instances fail closed (never report exit 0 success)
   check "default ExitStatus / ExecResult / CloseResult fail closed and ToString formats cleanly" (
     (default : ExitStatus) == .unknown &&
@@ -242,7 +244,7 @@ private def testExecCore : IO Unit := do
   let gcPid := (rGc.stdoutTrimmed.splitOn "\n").headD ""
   let mut gcGone := false
   if !gcPid.isEmpty && gcPid.all Char.isDigit then
-    for _ in [0:40] do
+    for _ in 0...<40 do
       let chk ← Process.exec "/bin/sh" #["-c", s!"kill -0 {gcPid} 2>/dev/null"] { timeoutMs := some 2000 }
       if !chk.succeeded then
         gcGone := true
@@ -288,7 +290,7 @@ private def testExecCore : IO Unit := do
     check "bounded draining enforces timeoutMs promptly against continuously flooding child"
       (rFlood.timedOut && rFlood.status == .signaled 9 && elapsed < 3000000000)
 
-private def testExecStdio : IO Unit := do
+def testExecStdio : IO Unit := do
   -- Stdin.null returns immediate EOF
   let rNull ← Process.exec "/bin/cat" #[] { stdin := .null, timeoutMs := some 2000 }
   check "Stdin.null redirects stdin to /dev/null (cat exits immediately)"
@@ -365,7 +367,7 @@ private def testExecStdio : IO Unit := do
       rMergedTrunc.succeeded && rMergedTrunc.stdoutTruncated && rMergedTrunc.stdoutBytes.size == 8
     )
 
-private def testPhaseTimingAndTelemetry : IO Unit := do
+def testPhaseTimingAndTelemetry : IO Unit := do
   -- Phase timing: default PROCESS_TIMING_FD & custom envVar, READY/DONE protocol edge cases
   let rPipeUnused ← Process.exec "/bin/sh" #["-c", "printf '%s' \"$MY_FD\""]
     { env := .inherit #[("MY_FD", some "99")], phaseTiming := some { envVar := "MY_FD" }, timeoutMs := some 5000 }
@@ -515,7 +517,7 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
 
     -- Concurrent minStackBytes spawns (raised and unraised in parallel) stay isolated without deadlocks
     let mut concTasks : Array (Task (Except IO.Error (Bool × Option (Int × Int)))) := #[]
-    for idx in [0:6] do
+    for idx in 0...<6 do
       let wantRaise := idx % 2 == 0
       let opts : ExecOptions :=
         if wantRaise then { minStackBytes := some req32 } else {}
@@ -609,7 +611,7 @@ private def testPhaseTimingAndTelemetry : IO Unit := do
       (rCpu.succeeded && ipcOk &&
        rCpu.usage.pCoreInstructions.isNone && rCpu.usage.pCoreCycles.isNone && rCpu.pCoreShareBps.isNone)
 
-private def testWorker : IO Unit := do
+def testWorker : IO Unit := do
   -- Nonexistent executable, empty/NUL argv/cwd, and invalid env fail immediately (both preferPCores false & true)
   let bad1 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := false }
   let bad2 ← Worker.spawn #["/nonexistent_lean_proc_worker_999"] { preferPCores := true }
@@ -720,7 +722,7 @@ private def testWorker : IO Unit := do
       let r2 ← w.readLine (some 5000)
       let rEof ← w.readLine (some 5000)
       let mut wAfterExit := true
-      for _ in [0:5] do
+      for _ in 0...<5 do
         if !(← w.writeLine "after_exit" (some 1000)) then
           wAfterExit := false
           break
@@ -838,13 +840,13 @@ private def testWorker : IO Unit := do
     match ← Worker.spawn #["/bin/sh", "-c", "/bin/sleep 10 >&2 & echo $!; exit 0"] {} with
     | .ok w =>
       let rReady ← w.readLine (some 5000)
-      let gcPid := match rReady with | .line s => s.trimAscii.toString | _ => ""
+      let gcPid := match rReady with | .line s => s.trimAscii.copy | _ => ""
       let t0 ← IO.monoNanosNow
       let cr ← w.close 2000
       let el := (← IO.monoNanosNow) - t0
       let mut gcDead := false
       if !gcPid.isEmpty && gcPid.all Char.isDigit then
-        for _ in [0:40] do
+        for _ in 0...<40 do
           let chk ← Process.exec "/bin/sh" #["-c", s!"kill -0 {gcPid} 2>/dev/null"] { timeoutMs := some 2000 }
           if !chk.succeeded then
             gcDead := true
@@ -904,7 +906,7 @@ private def testWorker : IO Unit := do
     let parseWorkerRlim (res : Except String Worker.ReadLine) : Option (Int × Int) :=
       match res with
       | .ok (.line s) =>
-        match s.trimAscii.toString.splitOn " " with
+        match s.trimAscii.copy.splitOn " " with
         | [sStr, hStr] =>
           match sStr.toInt?, hStr.toInt? with
           | some sv, some hv => some (sv, hv)
@@ -958,7 +960,7 @@ private def testWorker : IO Unit := do
     -- Concurrent Worker minStackBytes spawns (raised and unraised in parallel) stay isolated
     let base? ← queryWorkerRlim pyBin.toString {}
     let mut concTasks : Array (Task (Except IO.Error (Bool × Option (Int × Int)))) := #[]
-    for idx in [0:6] do
+    for idx in 0...<6 do
       let wantRaise := idx % 2 == 0
       let opts : Worker.Options :=
         if wantRaise then { minStackBytes := some req32 } else {}
@@ -1015,7 +1017,7 @@ private def testWorker : IO Unit := do
       check "Worker minStackBytes preserves FD isolation, EnvPolicy.clear, relative PATH, and ENOEXEC /bin/sh fallback"
         (fdIsoOk && rNoSh.toOption == some (.line "w=hello_w env=ok99 home=UNSET"))
 
-private def testFSAndLock : IO Unit := do
+def testFSAndLock : IO Unit := do
   -- isExecutable & lstatType? (including FIFO non-regular rejection)
   IO.FS.withTempDir fun d => do
     let nonExec := d / "noexec"
@@ -1242,7 +1244,7 @@ private def testFSAndLock : IO Unit := do
        exStRes.toOption == some "ex_ok" && exStN == 1 && symLockFail && invalidLocksFail &&
        threwAndReleased && sharedMatrixOk && exBlocksShared && crossProcOk)
 
-def main : IO UInt32 := do
+public def main : IO UInt32 := do
   testArgv
   testEnv
   testExecCore
