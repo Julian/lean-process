@@ -26,7 +26,8 @@ Use record syntax on `ExecOptions` / `Command`, or compose fluent `Command` buil
 `ofArgv`, `toArgv`, `arg`, `appendArgs`, `withCwd`, `withEnvPolicy`, `clearEnv`, `setEnv`,
 `setEnvs`, `unsetEnv`, `unsetEnvs`, `withStdin*`, `withStdout`, `withStderr`,
 `withStderrToStdout`, `withInheritStdio`, `withTimeoutMs`, `withNoTimeout`, `withKillGraceMs`,
-`withPhaseTiming`, `withPreferPCores`, `withMinStackBytes`).
+`withPhaseTiming`, `withPreferPCores`, `withMinStackBytes`, `withTelemetry`,
+`withHardwareCounters`, `withProcessGroupMemory`).
 
 {docstring Process.EnvPolicy}
 
@@ -37,6 +38,12 @@ Use record syntax on `ExecOptions` / `Command`, or compose fluent `Command` buil
 {docstring Process.StderrTarget}
 
 {docstring Process.PhaseTimingConfig}
+
+{docstring Process.TelemetryConfig}
+
+{docstring Process.TelemetryConfig.none}
+
+{docstring Process.TelemetryConfig.all}
 
 {docstring Process.ExecOptions}
 
@@ -57,6 +64,12 @@ Use record syntax on `ExecOptions` / `Command`, or compose fluent `Command` buil
 {docstring Process.Command.withInheritStdio}
 
 {docstring Process.Command.withMinStackBytes}
+
+{docstring Process.Command.withTelemetry}
+
+{docstring Process.Command.withHardwareCounters}
+
+{docstring Process.Command.withProcessGroupMemory}
 
 # Execution Functions
 %%%
@@ -157,6 +170,8 @@ file := "results"
 {docstring Process.ExecError.result}
 
 {docstring Process.pidUsage}
+
+{docstring Process.pgroupAnonMemBytes}
 
 {docstring Process.hasHeterogeneousCores}
 

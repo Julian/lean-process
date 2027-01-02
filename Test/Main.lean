@@ -424,20 +424,73 @@ def testPhaseTimingAndTelemetry : IO Unit := do
   let myPid ← IO.Process.getPID
   let uSelf ← Process.pidUsage myPid
   let uZero ← Process.pidUsage 0
+  let rUnameS ← Process.exec "uname" #["-s"] { timeoutMs := some 5000 }
+  let osName := if rUnameS.succeeded then rUnameS.stdoutTrimmed else ""
+  let isDarwinOrLinux := osName == "Darwin" || osName == "Linux"
   let rRusage ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 50 ]; do i=$((i+1)); done"]
     { timeoutMs := some 5000 }
+  let rNoTimeout ← Process.exec "/bin/sh" #["-c", "echo no_to_ok"] {}
+  let rNoTimeoutEarlyClose ← Process.exec "/bin/sh" #["-c", "exec >&- 2>&-; /bin/sleep 0.05"] {}
+  let rNoTimeoutMem ← (Command.new "/bin/sh" #["-c", "/bin/sleep 0.03"]
+    |>.withProcessGroupMemory).exec
+  let rToggledOff ← (Command.new "/bin/sh" #["-c", "echo off"]
+    |>.withTelemetry .all
+    |>.withHardwareCounters false
+    |>.withProcessGroupMemory false
+    |>.withTimeoutMs 5000).exec
+  let rResetNone ← (Command.new "/bin/sh" #["-c", "echo reset"]
+    |>.withTelemetry .all
+    |>.withTelemetry .none
+    |>.withTimeoutMs 5000).exec
+  let rAllCross ← (Command.new "/bin/sh" #["-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done; /bin/sleep 0.02"]
+    |>.withTelemetry
+    |>.withTimeoutMs 5000).exec
   let rSpawnFail ← Process.exec "/nonexistent_lean_proc_rusage_999" #[] { timeoutMs := some 5000 }
+  let buildersOk :=
+    (Command.new "true" |>.withTelemetry .all |>.withHardwareCounters false |>.withProcessGroupMemory false).telemetry == TelemetryConfig.none &&
+    (Command.new "true" |>.withTelemetry .all |>.withTelemetry .none).telemetry == TelemetryConfig.none &&
+    (Command.new "true" |>.withHardwareCounters |>.withProcessGroupMemory).telemetry == TelemetryConfig.all
+  let allCrossIpcOk :=
+    if rAllCross.usage.instructions.isSome && rAllCross.usage.cycles.isSome then rAllCross.ipcX100.isSome
+    else rAllCross.ipcX100.isNone
   let rusageOk :=
+    buildersOk &&
     rRusage.succeeded &&
+    rRusage.usage.peakMemBytes > 0 &&
     rRusage.usage.minorFaults.isSome && rRusage.usage.minorFaults.getD 0 > 0 &&
     rRusage.usage.majorFaults.isSome &&
     rRusage.usage.volCtxSwitches.isSome &&
     rRusage.usage.involCtxSwitches.isSome &&
+    -- Default TelemetryConfig.none disables active polling and hardware counters
+    rRusage.usage.anonPeakMemBytes.isNone &&
+    rRusage.usage.instructions.isNone &&
+    rRusage.usage.cycles.isNone &&
+    rRusage.usage.pCoreInstructions.isNone &&
+    rRusage.usage.pCoreCycles.isNone &&
+    -- timeoutMs := none works cleanly with default event-driven wait (including early stdio close) and with processGroupMemory
+    rNoTimeout.succeeded && rNoTimeout.stdoutTrimmed == "no_to_ok" &&
+    rNoTimeout.usage.anonPeakMemBytes.isNone &&
+    rNoTimeoutEarlyClose.succeeded && rNoTimeoutEarlyClose.wallNs >= 35000000 &&
+    rNoTimeoutEarlyClose.usage.anonPeakMemBytes.isNone &&
+    rNoTimeoutMem.succeeded &&
+    (if isDarwinOrLinux then rNoTimeoutMem.usage.anonPeakMemBytes.isSome else rNoTimeoutMem.usage.anonPeakMemBytes.isNone) &&
+    -- Builder toggles disabling active telemetry suppress both counters and pgroup memory polling
+    rToggledOff.succeeded && rToggledOff.usage.anonPeakMemBytes.isNone &&
+    rToggledOff.usage.instructions.isNone && rToggledOff.usage.cycles.isNone &&
+    rResetNone.succeeded && rResetNone.usage.anonPeakMemBytes.isNone &&
+    rResetNone.usage.instructions.isNone && rResetNone.usage.cycles.isNone &&
+    -- Cross-platform TelemetryConfig.all check
+    rAllCross.succeeded && allCrossIpcOk &&
+    (if isDarwinOrLinux then rAllCross.usage.anonPeakMemBytes.isSome else rAllCross.usage.anonPeakMemBytes.isNone) &&
     rSpawnFail.usage.minorFaults.isNone &&
     rSpawnFail.usage.majorFaults.isNone &&
     rSpawnFail.usage.volCtxSwitches.isNone &&
-    rSpawnFail.usage.involCtxSwitches.isNone
-  check "ResourceUsage.ipcX100/pCoreShareBps, pidUsage, and wait4 rusage counters handle boundary values" (
+    rSpawnFail.usage.involCtxSwitches.isNone &&
+    rSpawnFail.usage.anonPeakMemBytes.isNone
+  let pgSelf ← Process.pgroupAnonMemBytes myPid
+  let pgZero ← Process.pgroupAnonMemBytes 0
+  let pgHuge ← Process.pgroupAnonMemBytes 0x80000000
+  check "ResourceUsage.ipcX100/pCoreShareBps, pidUsage, pgroupAnonMemBytes, TelemetryConfig modes, and wait4 rusage counters work" (
     (mkUsage (some 2500) (some 1000) (some 950)).ipcX100 == some 250 &&
     (mkUsage (some 2500) (some 1000) (some 950)).pCoreShareBps == some 9500 &&
     (mkUsage (some 2500) (some 1000) (some 0)).pCoreShareBps == some 0 &&
@@ -447,11 +500,89 @@ def testPhaseTimingAndTelemetry : IO Unit := do
     (mkUsage none (some 1000) none).ipcX100 == none &&
     (mkUsage (some 2500) (some 1000) none).pCoreShareBps == none &&
     myPid > 0 && (!System.Platform.isOSX || uSelf.peakMemBytes > 0) &&
+    (!isDarwinOrLinux || pgSelf > 0) && pgZero == 0 && pgHuge == 0 &&
     uSelf.minorFaults.isNone && uSelf.majorFaults.isNone &&
     uSelf.volCtxSwitches.isNone && uSelf.involCtxSwitches.isNone &&
     uZero.peakMemBytes == 0 && uZero.cycles.isNone && uZero.pCoreCycles.isNone &&
     uZero.minorFaults.isNone && rusageOk
   )
+
+  -- Multi-process process-group anonymous/physical memory accounting (opt-in on macOS & Linux; clean none on BSDs)
+  if let some pyBin ← Env.findInPath "python3" then
+    let rSingle ← (Command.new pyBin.toString #["-c",
+      "import os, time\nchunk = os.urandom(1024 * 1024)\nb = bytearray(chunk) * 12\ntime.sleep(0.06)\nprint('single_ok')\n"
+    ] |>.withProcessGroupMemory |>.withTimeoutMs 10000).exec
+    let rMulti ← Process.exec pyBin.toString #["-c",
+      "import os, time\n" ++
+      "rel_r, rel_w = os.pipe()\n" ++
+      "r_fds = []\npids = []\n" ++
+      "for _ in range(3):\n" ++
+      "    r, w = os.pipe()\n" ++
+      "    pid = os.fork()\n" ++
+      "    if pid == 0:\n" ++
+      "        os.close(r)\n" ++
+      "        os.close(rel_w)\n" ++
+      "        for prev_r in r_fds: os.close(prev_r)\n" ++
+      "        chunk = os.urandom(1024 * 1024)\n" ++
+      "        b = bytearray(chunk) * 20\n" ++
+      "        os.write(w, b'1')\n" ++
+      "        os.close(w)\n" ++
+      "        os.read(rel_r, 1)\n" ++
+      "        os.close(rel_r)\n" ++
+      "        os._exit(0)\n" ++
+      "    os.close(w)\n" ++
+      "    r_fds.append(r)\n" ++
+      "    pids.append(pid)\n" ++
+      "os.close(rel_r)\n" ++
+      "for r in r_fds:\n" ++
+      "    os.read(r, 1)\n" ++
+      "    os.close(r)\n" ++
+      "time.sleep(0.08)\n" ++
+      "os.close(rel_w)\n" ++
+      "for p in pids:\n" ++
+      "    os.waitpid(p, 0)\n" ++
+      "print('multi_ok')\n"
+    ] { timeoutMs := some 10000, telemetry := { processGroupMemory := true } }
+    let sAnon := rSingle.usage.anonPeakMemBytes.getD 0
+    let mAnon := rMulti.usage.anonPeakMemBytes.getD 0
+    let multiMemOk :=
+      rSingle.succeeded && rSingle.stdoutTrimmed == "single_ok" &&
+      rMulti.succeeded && rMulti.stdoutTrimmed == "multi_ok" &&
+      -- processGroupMemory alone does not enable hardware counters
+      rSingle.usage.instructions.isNone && rSingle.usage.cycles.isNone &&
+      rSingle.usage.pCoreInstructions.isNone && rSingle.usage.pCoreCycles.isNone &&
+      if isDarwinOrLinux then
+        rSingle.usage.anonPeakMemBytes.isSome &&
+        rMulti.usage.anonPeakMemBytes.isSome &&
+        rSingle.usage.peakMemBytes >= sAnon &&
+        rMulti.usage.peakMemBytes >= mAnon &&
+        -- 3 concurrent forked workers touching 20 MiB each must exceed 45 MiB combined (> 2x a single worker)
+        mAnon >= 45 * 1024 * 1024 &&
+        rMulti.usage.peakMemBytes >= 45 * 1024 * 1024 &&
+        mAnon > sAnon + 25 * 1024 * 1024
+      else
+        rSingle.usage.anonPeakMemBytes.isNone && rMulti.usage.anonPeakMemBytes.isNone
+    if !multiMemOk then
+      IO.eprintln s!"[diag pgroup mem] os={osName} single=(peak={rSingle.usage.peakMemBytes}, anon={repr rSingle.usage.anonPeakMemBytes}) multi=(peak={rMulti.usage.peakMemBytes}, anon={repr rMulti.usage.anonPeakMemBytes})"
+    -- hardwareCounters alone must not drop descendant peakMemBytes from wait4 ru_maxrss
+    let rChildMemHw ← (Command.new "/bin/sh" #["-c",
+      s!"\"{pyBin}\" -c \"import os; b = bytearray(os.urandom(1024 * 1024)) * 20; print('hw_child_ok')\""
+    ] |>.withHardwareCounters |>.withTimeoutMs 10000).exec
+    let hwChildMemOk :=
+      rChildMemHw.succeeded && rChildMemHw.stdoutTrimmed == "hw_child_ok" &&
+      rChildMemHw.usage.anonPeakMemBytes.isNone &&
+      rChildMemHw.usage.peakMemBytes >= 15 * 1024 * 1024
+    check "exec opt-in processGroupMemory polls incompressible multi-worker memory and hardwareCounters preserves descendant peakMemBytes"
+      (multiMemOk && hwChildMemOk)
+
+    -- Enabling hardwareCounters alone preserves wait4 descendant peakMemBytes baseline (e.g. shell-wrapped Python; `; true` prevents shell tail-exec)
+    let shPyCmd := s!"{Argv.quote pyBin.toString} -c 'b = bytearray(16 * 1024 * 1024)\nfor i in range(0, len(b), 4096): b[i] = 1'; true"
+    let rWrapHw ← (Command.new "/bin/sh" #["-c", shPyCmd]
+      |>.withHardwareCounters
+      |>.withTimeoutMs 10000).exec
+    check "hardwareCounters alone keeps wait4 descendant peakMemBytes baseline intact and leaves anonPeakMemBytes none"
+      (rWrapHw.succeeded && rWrapHw.usage.peakMemBytes >= 16 * 1024 * 1024 &&
+       rWrapHw.usage.anonPeakMemBytes.isNone)
 
   -- Child RLIMIT_STACK raising (minStackBytes): raise, clamp to rlim_max, never lower, preserve parent, and survive preferPCores/PATH/phaseTiming
   let rShStack ← (Command.new "sh" #["-c", "printf 'READY\\nDONE\\n' >&3; ulimit -s"]
@@ -582,33 +713,42 @@ def testPhaseTimingAndTelemetry : IO Unit := do
          mergedTxt.contains "err_line" &&
          rToStack.timedOut && rToStack.status == .signaled 9)
 
-  -- Bare-metal macOS Apple Silicon RUSAGE_INFO_V6 + preferPCores
-  let rUname ← Process.exec "/usr/bin/uname" #["-sm"] { timeoutMs := some 5000 }
+  -- Bare-metal macOS Apple Silicon RUSAGE_INFO_V6 + opt-in hardwareCounters / TelemetryConfig.all + preferPCores
+  let rUname ← Process.exec "uname" #["-sm"] { timeoutMs := some 5000 }
   if rUname.succeeded && rUname.stdoutTrimmed == "Darwin arm64" then
     let rVmm ← Process.exec "/usr/sbin/sysctl" #["-n", "kern.hv_vmm_present"] { timeoutMs := some 5000 }
     let isVm := rVmm.succeeded && rVmm.stdoutTrimmed == "1"
     if !isVm then
       let hetero ← Process.hasHeterogeneousCores
-      let rCpu ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"]
-        { timeoutMs := some 5000, preferPCores := true }
+      let rCpu ← (Command.new "/bin/sh" #["-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"]
+        |>.withTimeoutMs 5000
+        |>.withPreferPCores true
+        |>.withHardwareCounters).exec
+      let rAll ← (Command.new "/bin/sh" #["-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"]
+        |>.withTimeoutMs 5000
+        |>.withPreferPCores true
+        |>.withTelemetry).exec
       let pOk :=
         if hetero then
           rCpu.usage.pCoreInstructions.isSome &&
           (match rCpu.pCoreShareBps with | some p => p <= 10000 | none => false)
         else
           rCpu.pCoreShareBps.isNone
-      check "bare-metal macOS Apple Silicon populates instructions, cycles, IPC, and P-core share with preferPCores"
+      check "bare-metal macOS Apple Silicon opt-in hardwareCounters & TelemetryConfig.all populate instructions, cycles, IPC, and P-core share"
         (rCpu.succeeded && rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome &&
-         rCpu.ipcX100.isSome && pOk)
+         rCpu.ipcX100.isSome && rCpu.usage.anonPeakMemBytes.isNone && pOk &&
+         rAll.succeeded && rAll.usage.instructions.isSome && rAll.usage.cycles.isSome &&
+         rAll.usage.anonPeakMemBytes.isSome)
   else if !System.Platform.isOSX then
-    -- Linux / POSIX hardware counters via perf_event_open(2): consistent when host PMU permits, clean none when restricted
-    let rCpu ← Process.exec "/bin/sh" #["-c", "i=0; while [ $i -lt 500 ]; do i=$((i+1)); done"]
-      { timeoutMs := some 5000 }
+    -- Linux / POSIX opt-in hardware counters via perf_event_open(2): consistent when host PMU permits, clean none when restricted
+    let rCpu ← (Command.new "/bin/sh" #["-c", "i=0; while [ $i -lt 500 ]; do i=$((i+1)); done"]
+      |>.withTimeoutMs 5000
+      |>.withHardwareCounters).exec
     let ipcOk :=
       if rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome then rCpu.ipcX100.isSome
       else rCpu.ipcX100.isNone
-    check "non-macOS hardware counters are self-consistent when PMU is available and never report macOS P-core stats"
-      (rCpu.succeeded && ipcOk &&
+    check "non-macOS opt-in hardwareCounters are self-consistent when PMU is available, skip pgroup mem polling, and never report macOS P-core stats"
+      (rCpu.succeeded && ipcOk && rCpu.usage.anonPeakMemBytes.isNone &&
        rCpu.usage.pCoreInstructions.isNone && rCpu.usage.pCoreCycles.isNone && rCpu.pCoreShareBps.isNone)
 
 def testWorker : IO Unit := do

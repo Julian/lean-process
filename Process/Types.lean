@@ -4,7 +4,7 @@ module
 # Core Process Types ({lit}`Process.Types`)
 
 Configuration types ({lit}`EnvPolicy`, {lit}`Stdin`, {lit}`StdoutTarget`, {lit}`StderrTarget`,
-{lit}`PhaseTimingConfig`, {lit}`ExecOptions`), the fluent {lit}`Command` builder, and outcome types
+{lit}`PhaseTimingConfig`, {lit}`TelemetryConfig`, {lit}`ExecOptions`), the fluent {lit}`Command` builder, and outcome types
 ({lit}`ExitStatus`, {lit}`PhaseTiming`, {lit}`ResourceUsage`, {lit}`ExecResult`, {lit}`ExecError`).
 -/
 
@@ -99,17 +99,47 @@ structure PhaseTiming where
   sawDone    : Bool
   deriving Repr, BEq, Inhabited
 
+/-- Opt-in active telemetry configuration for one-shot process execution.
+    Passive exit-time metrics ({lit}`wallNs`, {lit}`userNs`, {lit}`sysNs`, {lit}`peakMemBytes`,
+    and POSIX {lit}`wait4` page-fault and context-switch counters) are always collected with zero
+    periodic polling and zero pre-exec handshake overhead. Enable fields here only when active
+    instrumentation is needed:
+    * {lit}`hardwareCounters`: collect retired CPU {lit}`instructions` and {lit}`cycles`
+      (macOS: {lit}`proc_pid_rusage` {lit}`RUSAGE_INFO_V6`/{lit}`V4` including Apple Silicon
+      P-core counters; Linux: {lit}`perf_event_open(2)` with pre-exec sync handshake when
+      permitted by the kernel/PMU).
+    * {lit}`processGroupMemory`: periodically poll anonymous/physical memory across the child
+      and its descendants while running (macOS: {lit}`proc_listpids(PROC_PGRP_ONLY)` +
+      {lit}`ri_phys_footprint`; Linux: {lit}`/proc` tree walk + {lit}`Pss_Anon`/{lit}`RssAnon`)
+      to populate {lit}`anonPeakMemBytes` and include descendants in {lit}`peakMemBytes`. -/
+structure TelemetryConfig where
+  /-- Collect CPU hardware performance counters ({lit}`instructions`, {lit}`cycles`, and Apple Silicon P-core counters). -/
+  hardwareCounters   : Bool := false
+  /-- Periodically poll process-group anonymous/physical memory across the child and its descendants. -/
+  processGroupMemory : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- No active instrumentation (default): passive {lit}`wait4` {lit}`rusage` and monotonic {lit}`wallNs` only. -/
+def TelemetryConfig.none : TelemetryConfig := {}
+
+/-- Enable all active telemetry ({name}`TelemetryConfig.hardwareCounters` and {name}`TelemetryConfig.processGroupMemory`). -/
+def TelemetryConfig.all : TelemetryConfig :=
+  { hardwareCounters := true, processGroupMemory := true }
+
 /-- CPU, memory, OS {lit}`rusage`, and hardware counter telemetry collected for a process.
-    * On macOS, {lit}`instructions`/{lit}`cycles` and {lit}`pCore*` come from {lit}`proc_pid_rusage`
-      ({lit}`RUSAGE_INFO_V6`/{lit}`V4`) and track the direct child task, whereas {lit}`userNs`/{lit}`sysNs`
-      include reaped descendants. {lit}`pCoreCycles = some 0` on a heterogeneous host
-      is distinct from {lean}`none` (non-heterogeneous host or counters unavailable).
-    * On Linux, {lit}`instructions`/{lit}`cycles` are collected via {lit}`perf_event_open(2)`
-      ({lit}`PERF_COUNT_HW_INSTRUCTIONS` / {lit}`PERF_COUNT_HW_CPU_CYCLES`, user-mode, inherited across
-      descendants, and scaled when PMU-multiplexed) when permitted by the kernel and host PMU.
-    * On POSIX platforms with {lit}`wait4(2)` (macOS, Linux, BSDs), {lit}`minorFaults`, {lit}`majorFaults`,
-      {lit}`volCtxSwitches`, and {lit}`involCtxSwitches` report {lit}`struct rusage` counters for the reaped
-      child and its descendants (and are {lean}`none` for {lit}`pidUsage` or {lit}`spawnFailed`). -/
+    * On POSIX platforms with {lit}`wait4(2)` (macOS, Linux, BSDs), {lit}`userNs`, {lit}`sysNs`,
+      and {lit}`peakMemBytes` are always populated passively for the reaped child and its
+      descendants (and are also populated for live processes on macOS by {lit}`pidUsage`), while
+      {lit}`minorFaults`, {lit}`majorFaults`, {lit}`volCtxSwitches`, and {lit}`involCtxSwitches`
+      report {lit}`struct rusage` counters for reaped children (and are {lean}`none` for
+      {lit}`pidUsage` or {lit}`spawnFailed`).
+    * Hardware counters ({lit}`instructions`, {lit}`cycles`, and Apple Silicon {lit}`pCore*`) are
+      opt-in via {name}`TelemetryConfig.hardwareCounters` (macOS: {lit}`proc_pid_rusage`
+      {lit}`RUSAGE_INFO_V6`/{lit}`V4` tracking the direct child task, where {lit}`pCoreCycles = some 0`
+      on a heterogeneous host is distinct from {lean}`none`; Linux: {lit}`perf_event_open(2)`
+      user-mode counters inherited across descendants and scaled when PMU-multiplexed).
+    * Process-group memory polling ({lit}`anonPeakMemBytes`, also folded into {lit}`peakMemBytes`
+      via {lit}`max`) is opt-in via {name}`TelemetryConfig.processGroupMemory`. -/
 structure ResourceUsage where
   /-- User-mode CPU time in nanoseconds (including reaped descendants). -/
   userNs            : Nat := 0
@@ -133,6 +163,19 @@ structure ResourceUsage where
   volCtxSwitches    : Option Nat := none
   /-- Involuntary context switches / preemptions ({lit}`ru_nivcsw`, including reaped descendants). -/
   involCtxSwitches  : Option Nat := none
+  /-- Peak process-group anonymous/physical memory in bytes polled across the child and its
+      descendants while running when {name}`TelemetryConfig.processGroupMemory` is enabled
+      (macOS: {lit}`max(ri_lifetime_max_phys_footprint, sum(ri_phys_footprint))` over
+      {lit}`PROC_PGRP_ONLY`; Linux: {lit}`sum(Pss_Anon)` across multi-process trees walked via
+      {lit}`/proc/<p>/task/<tid>/children` with {lit}`/proc` {lit}`pgrp` fallback, or {lit}`RssAnon`
+      for single-process runs, excluding clean file-backed page cache and avoiding CoW
+      double-counting). Note that on Linux, very short-lived processes exiting before the initial
+      {lit}`/proc` read can still report {name}`Option.none`, and {lit}`/proc/.../children` tracks
+      direct descendant trees (so double-forked grandchildren reparented to PID 1 may be missed
+      while descendants that called {lit}`setsid` are included). Always {name}`Option.none` unless
+      {name}`TelemetryConfig.processGroupMemory` is enabled, or on spawn failure / unsupported
+      platforms. -/
+  anonPeakMemBytes  : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- Total user + system CPU time in nanoseconds. -/
@@ -231,6 +274,10 @@ structure ExecOptions where
       executables linked with a custom {lit}`-Wl,-stack_size` (where in-process {lit}`setrlimit`
       fails with {lit}`EINVAL`). -/
   minStackBytes : Option Nat := none
+  /-- Opt-in active telemetry (hardware performance counters and/or process-group memory polling).
+      Defaults to {name}`TelemetryConfig.none` (passive {lit}`wait4` {lit}`rusage` and {lit}`wallNs`
+      only, with zero periodic event-loop wakeups and zero {lit}`perf_event_open` overhead). -/
+  telemetry     : TelemetryConfig := {}
   deriving Repr, BEq, Inhabited
 
 /-- Command specification combining executable, arguments, and {name}`ExecOptions`.
@@ -338,6 +385,19 @@ def Command.withPreferPCores (c : Command) (enable : Bool := true) : Command :=
     See {name}`ExecOptions.minStackBytes`. -/
 def Command.withMinStackBytes (c : Command) (bytes : Nat) : Command :=
   { c with minStackBytes := some bytes }
+
+/-- Configure opt-in active telemetry (defaults to {name}`TelemetryConfig.all`).
+    See {name}`TelemetryConfig`. -/
+def Command.withTelemetry (c : Command) (cfg : TelemetryConfig := .all) : Command :=
+  { c with telemetry := cfg }
+
+/-- Opt in (or out) of CPU hardware counter collection ({lit}`instructions`, {lit}`cycles`, and Apple Silicon P-core counters). -/
+def Command.withHardwareCounters (c : Command) (enable : Bool := true) : Command :=
+  { c with telemetry := { c.telemetry with hardwareCounters := enable } }
+
+/-- Opt in (or out) of periodic process-group anonymous/physical memory polling ({name}`ResourceUsage.anonPeakMemBytes`). -/
+def Command.withProcessGroupMemory (c : Command) (enable : Bool := true) : Command :=
+  { c with telemetry := { c.telemetry with processGroupMemory := enable } }
 
 /-- Complete outcome of a one-shot process execution.
     Raw captured outputs are stored in {lit}`stdoutBytes` / {lit}`stderrBytes`; UTF-8 decoded views are

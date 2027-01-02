@@ -18,7 +18,7 @@ quoting/splitting, and {lit}`PATH`/environment utilities for Lean 4.
 ## Modules
 
 * {module}`Process.Types` — core configuration, command builder, exit status, telemetry, and result types.
-* {module}`Process.Exec` — one-shot session-isolated process execution and live {name}`Process.pidUsage` telemetry.
+* {module}`Process.Exec` — one-shot session-isolated process execution and live {name}`Process.pidUsage` / {name}`Process.pgroupAnonMemBytes` telemetry.
 * {module}`Process.Worker` — persistent line-framed bidirectional worker processes.
 * {module}`Process.Lock` — cross-process shared and exclusive {lit}`flock` advisory locks.
 * {module}`Process.FS` — atomic writes, symlink-safe unlink, recursive {lit}`chmod` without following symlinks, executable checks, and CoW clone detection.

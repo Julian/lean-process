@@ -7,7 +7,7 @@ import Process.Env
 # One-Shot Process Execution ({lit}`Process.Exec`)
 
 Session-isolated POSIX process execution backed by the C99 shim ({lit}`c_shim/process_shim.c`),
-along with live {lit}`proc_pid_rusage` telemetry and opt-in Apple Silicon P-core promotion.
+along with live {lit}`proc_pid_rusage` / process-group memory telemetry and opt-in Apple Silicon P-core promotion.
 -/
 namespace Process
 
@@ -32,6 +32,17 @@ public def promoteToPCores : IO Bool :=
 
 @[extern "lean_process_pid_rusage"]
 opaque pidRusageRaw (pid : UInt32) : IO (Array Nat)
+
+@[extern "lean_process_pgroup_anon_mem"]
+opaque pgroupAnonMemRaw (pgid : UInt32) : IO Nat
+
+/-- Query live process-group anonymous/physical memory in bytes for process group {name}`pgid`
+    (macOS: summed {lit}`ri_phys_footprint` via {lit}`PROC_PGRP_ONLY`, falling back to direct PID
+    lookup when no group members are listed; Linux: summed {lit}`Pss_Anon` across multi-process
+    trees walked via {lit}`/proc/<p>/task/<tid>/children` with {lit}`/proc` {lit}`pgrp` fallback,
+    or {lit}`RssAnon` for a single process; {lean}`0` on unsupported platforms or inaccessible PIDs). -/
+public def pgroupAnonMemBytes (pgid : UInt32) : IO Nat :=
+  pgroupAnonMemRaw pgid
 
 /-- Query live resource usage telemetry for {name}`pid` (populated on macOS via {lit}`proc_pid_rusage`;
     returns empty zeros on non-macOS or inaccessible PIDs). -/
@@ -93,6 +104,7 @@ def decodeWire (w : ExecWire) : ExecResult :=
   let sawDone   := gi 6 != 0
   let hasPCore  := gi 7 != 0
   let hasRusage := gi 8 != 0
+  let hasAnon   := gi 9 != 0
   let inst := gn 7
   let cyc  := gn 8
   let phaseTiming? : Option PhaseTiming :=
@@ -111,6 +123,7 @@ def decodeWire (w : ExecWire) : ExecResult :=
     majorFaults       := if hasRusage then some (gn 12) else none
     volCtxSwitches    := if hasRusage then some (gn 13) else none
     involCtxSwitches  := if hasRusage then some (gn 14) else none
+    anonPeakMemBytes  := if hasAnon then some (gn 15) else none
   }
   {
     status
@@ -163,7 +176,12 @@ public def execArgv (argv : Array String) (opts : ExecOptions := {}) : IO ExecRe
   let hasTiming : UInt8 := if opts.phaseTiming.isSome then 1 else 0
   let preferPCores : UInt8 := if opts.preferPCores then 1 else 0
   let envClear : UInt8 := if isClear then 1 else 0
-  let modes := ByteArray.mk #[stdinMode, stdoutMode, stderrMode, envClear, hasTimeout, hasTiming, preferPCores]
+  let collectHwCounters : UInt8 := if opts.telemetry.hardwareCounters then 1 else 0
+  let pollPgroupMem : UInt8 := if opts.telemetry.processGroupMemory then 1 else 0
+  let modes := ByteArray.mk #[
+    stdinMode, stdoutMode, stderrMode, envClear, hasTimeout, hasTiming, preferPCores,
+    collectHwCounters, pollPgroupMem
+  ]
   let paths := #[cwdStr, stdinPath, stdoutPath, stderrPath]
   let wire ← execRaw argv paths encodedEnv stdinBytes modes
     (clampUInt64 timeoutVal) (clampUInt64 opts.killGraceMs)

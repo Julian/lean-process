@@ -74,8 +74,8 @@ extern char **environ;
 
 #define MAX_CTL_DRAIN_PER_CALL (64u * 1024u)
 #define MAX_IO_DRAIN_PER_CALL  (64u * 1024u)
-#define PROC_WIRE_INTS         9
-#define PROC_WIRE_NATS         15
+#define PROC_WIRE_INTS         10
+#define PROC_WIRE_NATS         16
 #define PROC_TIMING_CHILD_FD   3
 
 enum {
@@ -656,6 +656,353 @@ static int read_exec_errno(int fd, int *out_err) {
         return 1;
     }
     return 0;
+}
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    return (b > UINT64_MAX - a) ? UINT64_MAX : (a + b);
+}
+
+static uint64_t mem_poll_interval_ms(uint64_t elapsed_ns) {
+    if (elapsed_ns < 5000000ull)    return 2;
+    if (elapsed_ns < 200000000ull)  return 5;
+    if (elapsed_ns < 2000000000ull) return 20;
+    return 50;
+}
+
+static uint64_t mem_poll_wait_cap_ms(uint64_t now_ns, uint64_t start_ns, uint64_t last_poll_ns) {
+    uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ull;
+    uint64_t iv_ms = mem_poll_interval_ms(elapsed_ns);
+    uint64_t iv_ns = iv_ms * 1000000ull;
+    uint64_t since_ns = (now_ns >= last_poll_ns) ? (now_ns - last_poll_ns) : 0ull;
+    if (since_ns >= iv_ns) return 1;
+    uint64_t rem_ms = (iv_ns - since_ns + 999999ull) / 1000000ull;
+    return (rem_ms > 0) ? rem_ms : 1;
+}
+#endif
+
+#if defined(__APPLE__)
+/* Sum live `ri_phys_footprint` across all processes in process group `pgid` (macOS).
+   Excludes clean file-backed page cache and captures concurrent forked workers. */
+static uint64_t query_darwin_pgroup_phys_footprint(pid_t pgid, int *out_nprocs) {
+    if (out_nprocs) *out_nprocs = 0;
+    if (pgid <= 0) return 0;
+    pid_t stack_pids[128];
+    pid_t *pids = stack_pids;
+    int cap_bytes = (int)sizeof(stack_pids);
+    int nb = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, cap_bytes);
+    pid_t *heap_pids = NULL;
+    if (nb >= cap_bytes) {
+        int probe = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, NULL, 0);
+        size_t need_pids = (probe > 0) ? ((size_t)probe / sizeof(pid_t) * 2 + 64) : 4096;
+        if (need_pids < 4096) need_pids = 4096;
+        if (need_pids > 65536) need_pids = 65536;
+        heap_pids = (pid_t *)malloc(need_pids * sizeof(pid_t));
+        if (heap_pids) {
+            pids = heap_pids;
+            cap_bytes = (int)(need_pids * sizeof(pid_t));
+            nb = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, cap_bytes);
+        }
+    }
+    if (nb > cap_bytes) nb = cap_bytes;
+    int count = (nb > 0) ? (nb / (int)sizeof(pid_t)) : 0;
+    uint64_t total = 0;
+    int ok_count = 0;
+    int seen_root = 0;
+    for (int i = 0; i < count; i++) {
+        pid_t p = pids[i];
+        if (p <= 0) continue;
+        if (p == pgid) seen_root = 1;
+        struct rusage_info_v4 ri4;
+        memset(&ri4, 0, sizeof(ri4));
+        if (proc_pid_rusage(p, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
+            total = sat_add_u64(total, ri4.ri_phys_footprint);
+            ok_count++;
+        }
+    }
+    if (!seen_root && count == 0) {
+        struct rusage_info_v4 ri4;
+        memset(&ri4, 0, sizeof(ri4));
+        if (proc_pid_rusage(pgid, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
+            total = sat_add_u64(total, ri4.ri_phys_footprint);
+            ok_count++;
+        }
+    }
+    if (heap_pids) free(heap_pids);
+    if (out_nprocs) *out_nprocs = ok_count;
+    return total;
+}
+#endif
+
+#if defined(__linux__)
+
+static int parse_pid_token(const char *s, int require_end, const char **out_next, pid_t *out_pid) {
+    if (!s || *s < '0' || *s > '9') return 0;
+    errno = 0;
+    char *endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (errno == ERANGE || endp == s || v <= 0 || v > INT32_MAX) return 0;
+    if (require_end) {
+        if (*endp != '\0') return 0;
+    } else {
+        if (*endp != '\0' && *endp != ' ' && *endp != '\t' && *endp != '\n' && *endp != '\r')
+            return 0;
+    }
+    if (out_next) *out_next = endp;
+    *out_pid = (pid_t)v;
+    return 1;
+}
+
+/* Stream `/proc/<pid>/status` or `smaps_rollup` line-by-line (4 KiB buffer, no truncation on
+   long `Groups:` lines), fail closed on read error, and saturate safely to `UINT64_MAX`. */
+static int read_proc_kb_field(const char *path, const char *prefix, uint64_t *out_bytes) {
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 0;
+    size_t plen = strlen(prefix);
+    char buf[4096];
+    size_t carry = 0;
+    int skip_line = 0;
+    int found = 0;
+    for (;;) {
+        ssize_t r;
+        do { r = read(fd, buf + carry, sizeof(buf) - 1 - carry); } while (r < 0 && errno == EINTR);
+        if (r < 0) {
+            close(fd);
+            return 0;
+        }
+        size_t total = carry + (size_t)r;
+        int eof = (r == 0);
+        size_t pos = 0;
+        while (pos < total) {
+            char *nl = (char *)memchr(buf + pos, '\n', total - pos);
+            if (!nl && !eof) {
+                /* Line continues in next read. If buffer is full without newline, discard rest of this line. */
+                if (pos == 0 && total == sizeof(buf) - 1) {
+                    skip_line = 1;
+                    pos = total;
+                }
+                break;
+            }
+            size_t line_end = nl ? (size_t)(nl - buf) : total;
+            if (!skip_line) {
+                size_t line_len = line_end - pos;
+                if (line_len >= plen && memcmp(buf + pos, prefix, plen) == 0) {
+                    size_t i = pos + plen;
+                    while (i < line_end && (buf[i] == ' ' || buf[i] == '\t')) i++;
+                    if (i < line_end && buf[i] >= '0' && buf[i] <= '9') {
+                        uint64_t kb = 0;
+                        int saturated = 0;
+                        while (i < line_end && buf[i] >= '0' && buf[i] <= '9') {
+                            uint64_t d = (uint64_t)(buf[i] - '0');
+                            if (kb > (UINT64_MAX / 1024ull - d) / 10ull) {
+                                saturated = 1;
+                                while (i < line_end && buf[i] >= '0' && buf[i] <= '9') i++;
+                                break;
+                            }
+                            kb = kb * 10ull + d;
+                            i++;
+                        }
+                        if (i == line_end || buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == 'k') {
+                            *out_bytes = saturated ? UINT64_MAX : (kb * 1024ull);
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (nl) {
+                skip_line = 0;
+                pos = line_end + 1;
+            } else {
+                pos = total;
+            }
+        }
+        if (found || eof) break;
+        carry = total - pos;
+        if (carry > 0 && pos > 0) memmove(buf, buf + pos, carry);
+    }
+    close(fd);
+    return found;
+}
+
+static int read_linux_pid_anon_bytes(pid_t p, int prefer_pss, uint64_t *out_bytes) {
+    char path[96];
+    if (prefer_pss) {
+        (void)snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", (int)p);
+        if (read_proc_kb_field(path, "Pss_Anon:", out_bytes)) return 1;
+        (void)snprintf(path, sizeof(path), "/proc/%d/status", (int)p);
+        return read_proc_kb_field(path, "RssAnon:", out_bytes);
+    } else {
+        (void)snprintf(path, sizeof(path), "/proc/%d/status", (int)p);
+        if (read_proc_kb_field(path, "RssAnon:", out_bytes)) return 1;
+        (void)snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", (int)p);
+        return read_proc_kb_field(path, "Pss_Anon:", out_bytes);
+    }
+}
+
+static int pid_list_contains(const pid_t *arr, size_t n, pid_t target) {
+    for (size_t i = 0; i < n; i++) {
+        if (arr[i] == target) return 1;
+    }
+    return 0;
+}
+
+static int read_linux_stat_pgrp(pid_t p, pid_t *out_pgrp) {
+    char path[64];
+    (void)snprintf(path, sizeof(path), "/proc/%d/stat", (int)p);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 0;
+    char buf[512];
+    size_t len = 0;
+    while (len + 1 < sizeof(buf)) {
+        ssize_t r = read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (r > 0) len += (size_t)r;
+        else if (r == 0) break;
+        else if (errno == EINTR) continue;
+        else { close(fd); return 0; }
+    }
+    close(fd);
+    if (len == 0) return 0;
+    buf[len] = '\0';
+    /* Skip past the LAST ')' to avoid comm names containing spaces or parentheses. */
+    const char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return 0;
+    const char *q = rp + 2;
+    /* Fields after ') ': state(3), ppid(4), pgrp(5) */
+    while (*q && *q != ' ') q++;
+    if (*q != ' ') return 0;
+    q++;
+    while (*q && *q != ' ') q++;
+    if (*q != ' ') return 0;
+    q++;
+    return parse_pid_token(q, 0, NULL, out_pgrp);
+}
+
+static void stream_linux_children_file(int fd, pid_t *out_pids, size_t *n_ptr, size_t max_pids) {
+    char buf[4096];
+    size_t carry = 0;
+    for (;;) {
+        if (*n_ptr >= max_pids) break;
+        ssize_t r;
+        do { r = read(fd, buf + carry, sizeof(buf) - 1 - carry); } while (r < 0 && errno == EINTR);
+        if (r < 0) break;
+        size_t total = carry + (size_t)r;
+        int eof = (r == 0);
+        size_t parse_end = total;
+        if (!eof && parse_end > 0) {
+            /* Hold any trailing partial token across buffer refills so PIDs are never split. */
+            while (parse_end > 0 && buf[parse_end - 1] != ' ' &&
+                   buf[parse_end - 1] != '\t' && buf[parse_end - 1] != '\n') {
+                parse_end--;
+            }
+            if (parse_end == 0 && total == sizeof(buf) - 1) {
+                /* Pathological oversized token without whitespace; stop cleanly. */
+                break;
+            }
+        }
+        char saved = buf[parse_end];
+        buf[parse_end] = '\0';
+        const char *q = buf;
+        while (*q && *n_ptr < max_pids) {
+            while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+            if (*q == '\0') break;
+            pid_t cpid = 0;
+            const char *next = NULL;
+            if (!parse_pid_token(q, 0, &next, &cpid)) {
+                while (*q && *q != ' ' && *q != '\t' && *q != '\n') q++;
+                continue;
+            }
+            q = next;
+            if (!pid_list_contains(out_pids, *n_ptr, cpid)) {
+                out_pids[(*n_ptr)++] = cpid;
+            }
+        }
+        buf[parse_end] = saved;
+        if (eof) break;
+        carry = total - parse_end;
+        if (carry > 0 && parse_end > 0) memmove(buf, buf + parse_end, carry);
+    }
+}
+
+static size_t collect_linux_pgroup_pids(pid_t root_pid, pid_t *out_pids, size_t max_pids) {
+    if (root_pid <= 0 || max_pids == 0) return 0;
+    size_t n = 0;
+    out_pids[n++] = root_pid;
+    /* Fast path: BFS over /proc/<p>/task/<tid>/children (O(tree size)). */
+    int saw_children_file = 0;
+    for (size_t head = 0; head < n && n < max_pids; head++) {
+        char task_dir[64];
+        (void)snprintf(task_dir, sizeof(task_dir), "/proc/%d/task", (int)out_pids[head]);
+        DIR *td = opendir(task_dir);
+        if (!td) continue;
+        struct dirent *tent;
+        while ((tent = readdir(td)) != NULL && n < max_pids) {
+            pid_t tid = 0;
+            if (!parse_pid_token(tent->d_name, 1, NULL, &tid)) continue;
+            char cpath[64];
+            (void)snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/children",
+                           (int)out_pids[head], (int)tid);
+            int fd;
+            do { fd = open(cpath, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd < 0) continue;
+            saw_children_file = 1;
+            stream_linux_children_file(fd, out_pids, &n, max_pids);
+            close(fd);
+        }
+        closedir(td);
+    }
+    if (!saw_children_file) {
+        /* Fallback when CONFIG_PROC_CHILDREN is disabled: scan /proc for pgrp == root_pid. */
+        DIR *pd = opendir("/proc");
+        if (pd) {
+            struct dirent *ent;
+            while ((ent = readdir(pd)) != NULL && n < max_pids) {
+                pid_t p = 0;
+                if (!parse_pid_token(ent->d_name, 1, NULL, &p)) continue;
+                if (pid_list_contains(out_pids, n, p)) continue;
+                pid_t pg = 0;
+                if (read_linux_stat_pgrp(p, &pg) && pg == root_pid) {
+                    out_pids[n++] = p;
+                }
+            }
+            closedir(pd);
+        }
+    }
+    return n;
+}
+
+static uint64_t query_linux_pgroup_anon_bytes(pid_t root_pid, int *out_nprocs) {
+    if (out_nprocs) *out_nprocs = 0;
+    if (root_pid <= 0) return 0;
+    pid_t stack_pids[512];
+    pid_t *pids = stack_pids;
+    size_t cap = 512;
+    size_t npids = collect_linux_pgroup_pids(root_pid, pids, cap);
+    pid_t *heap_pids = NULL;
+    if (npids >= cap) {
+        size_t big_cap = 4096;
+        heap_pids = (pid_t *)malloc(big_cap * sizeof(pid_t));
+        if (heap_pids) {
+            pids = heap_pids;
+            npids = collect_linux_pgroup_pids(root_pid, pids, big_cap);
+        }
+    }
+    int prefer_pss = (npids > 1) ? 1 : 0;
+    uint64_t total = 0;
+    int ok_count = 0;
+    for (size_t i = 0; i < npids; i++) {
+        uint64_t bytes = 0;
+        if (read_linux_pid_anon_bytes(pids[i], prefer_pss, &bytes)) {
+            total = sat_add_u64(total, bytes);
+            ok_count++;
+        }
+    }
+    if (heap_pids) free(heap_pids);
+    if (out_nprocs) *out_nprocs = ok_count;
+    return total;
 }
 #endif
 
@@ -1722,11 +2069,11 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     uint64_t min_stack_bytes
 ) {
     ensure_sigpipe_ignored();
-    /* ints: exitKind, exitVal, timedOut, outTrunc, errTrunc, sawReady, sawDone, hasPCore, hasRusage */
+    /* ints: exitKind, exitVal, timedOut, outTrunc, errTrunc, sawReady, sawDone, hasPCore, hasRusage, hasAnon */
     int64_t ints[PROC_WIRE_INTS];
     /* nats: wallNs, userNs, sysNs, peakMemBytes, startupNs, steadyNs, teardownNs,
              instructions, cycles, pCoreInstructions, pCoreCycles,
-             minorFaults, majorFaults, volCtxSwitches, involCtxSwitches */
+             minorFaults, majorFaults, volCtxSwitches, involCtxSwitches, anonPeakMemBytes */
     uint64_t nats[PROC_WIRE_NATS];
     memset(ints, 0, sizeof(ints));
     memset(nats, 0, sizeof(nats));
@@ -1734,17 +2081,21 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     buf_t ob = {0, 0, 0, clamp_max_bytes(max_stdout_bytes), 0};
     buf_t eb = {0, 0, 0, clamp_max_bytes(max_stderr_bytes), 0};
 
-    if (lean_sarray_size(modes_arr) < 7 || lean_array_size(paths_arr) < 4) {
+    if (lean_sarray_size(modes_arr) < 9 || lean_array_size(paths_arr) < 4) {
         return mk_spawn_err(EINVAL, &ob, &eb);
     }
     const uint8_t *modes = lean_sarray_cptr(modes_arr);
-    uint8_t stdin_mode    = modes[0];
-    uint8_t stdout_mode   = modes[1];
-    uint8_t stderr_mode   = modes[2];
-    uint8_t env_clear     = modes[3];
-    uint8_t has_timeout   = modes[4];
-    uint8_t has_timing    = modes[5];
-    uint8_t prefer_pcores = modes[6];
+    uint8_t stdin_mode          = modes[0];
+    uint8_t stdout_mode         = modes[1];
+    uint8_t stderr_mode         = modes[2];
+    uint8_t env_clear           = modes[3];
+    uint8_t has_timeout         = modes[4];
+    uint8_t has_timing          = modes[5];
+    uint8_t prefer_pcores       = modes[6];
+    uint8_t collect_hw_counters = modes[7];
+    uint8_t poll_pgroup_mem     = modes[8];
+    (void)collect_hw_counters;
+    (void)poll_pgroup_mem;
 
     if (stdin_mode > STDIN_MODE_INHERIT || stdout_mode > STDOUT_MODE_INHERIT ||
         stderr_mode > STDERR_MODE_INHERIT) {
@@ -1895,7 +2246,7 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     }
 #else
 #if PROC_HAVE_LINUX_PERF
-    int use_pmu = linux_pmu_available();
+    int use_pmu = collect_hw_counters ? linux_pmu_available() : 0;
     if (use_pmu && make_pipe_cloexec_ge(go_p, min_fd)) {
         use_pmu = 0;
     }
@@ -2094,6 +2445,10 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
     ctl_t ctl;
     memset(&ctl, 0, sizeof(ctl));
 
+    uint64_t last_mem_poll_ns = start_ns;
+    uint64_t pgroup_anon_peak_bytes = 0;
+    int saw_pgroup_anon = 0;
+
 #if defined(__APPLE__)
     int kq = cw.exited ? -1 : kqueue();
     if (kq >= 0) {
@@ -2118,6 +2473,16 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
                 break;
             }
         }
+        if (kq >= 0 && !cw.exited) (void)check_exited(pid, &cw);
+    }
+    if (poll_pgroup_mem && !cw.exited && pid > 0) {
+        int np0 = 0;
+        uint64_t cur0 = query_darwin_pgroup_phys_footprint(pid, &np0);
+        if (np0 > 0 && cur0 > 0) {
+            saw_pgroup_anon = 1;
+            if (cur0 > pgroup_anon_peak_bytes) pgroup_anon_peak_bytes = cur0;
+        }
+        last_mem_poll_ns = mono_ns();
     }
     while (!cw.exited) {
         if (handle_timeout(pid, start_ns, has_timeout, timeout_ms, kill_grace_ms,
@@ -2127,10 +2492,24 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         }
         if (kq >= 0) {
             struct kevent fired[8];
-            uint64_t wait_ms = compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
-                                                    term_sent_ns, kill_grace_ms, 10);
-            struct timespec ts = {(time_t)(wait_ms / 1000ull), (long)((wait_ms % 1000ull) * 1000000ull)};
-            int nev = kevent(kq, NULL, 0, fired, 8, &ts);
+            struct timespec ts;
+            const struct timespec *ts_ptr = NULL;
+            if (poll_pgroup_mem) {
+                uint64_t now_pre = mono_ns();
+                uint64_t mem_cadence_ms = mem_poll_wait_cap_ms(now_pre, start_ns, last_mem_poll_ns);
+                uint64_t wait_ms = compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
+                                                        term_sent_ns, kill_grace_ms, mem_cadence_ms);
+                ts.tv_sec = (time_t)(wait_ms / 1000ull);
+                ts.tv_nsec = (long)((wait_ms % 1000ull) * 1000000ull);
+                ts_ptr = &ts;
+            } else if (has_timeout && to_state != TO_KILL_SENT) {
+                uint64_t wait_ms = compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
+                                                        term_sent_ns, kill_grace_ms, 60000ull);
+                ts.tv_sec = (time_t)(wait_ms / 1000ull);
+                ts.tv_nsec = (long)((wait_ms % 1000ull) * 1000000ull);
+                ts_ptr = &ts;
+            }
+            int nev = kevent(kq, NULL, 0, fired, 8, ts_ptr);
             if (nev < 0) {
                 if (errno != EINTR) {
                     close(kq);
@@ -2185,6 +2564,19 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
             }
         }
         if (!cw.exited) (void)check_exited(pid, &cw);
+        if (poll_pgroup_mem && !cw.exited && pid > 0) {
+            uint64_t now_m = mono_ns();
+            uint64_t iv_ns = mem_poll_interval_ms((now_m >= start_ns) ? (now_m - start_ns) : 0ull) * 1000000ull;
+            if (now_m >= last_mem_poll_ns && (now_m - last_mem_poll_ns) >= iv_ns) {
+                int np = 0;
+                uint64_t cur_mem = query_darwin_pgroup_phys_footprint(pid, &np);
+                if (np > 0 && cur_mem > 0) {
+                    saw_pgroup_anon = 1;
+                    if (cur_mem > pgroup_anon_peak_bytes) pgroup_anon_peak_bytes = cur_mem;
+                }
+                last_mem_poll_ns = mono_ns();
+            }
+        }
     }
     if (kq >= 0) close(kq);
 #else
@@ -2196,6 +2588,17 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
             int fl = fcntl(pidfd, F_GETFD, 0);
             if (fl >= 0) (void)fcntl(pidfd, F_SETFD, fl | FD_CLOEXEC);
         }
+    }
+#endif
+#if defined(__linux__)
+    if (poll_pgroup_mem && !cw.exited && pid > 0) {
+        int np0 = 0;
+        uint64_t cur0 = query_linux_pgroup_anon_bytes(pid, &np0);
+        if (np0 > 0 && cur0 > 0) {
+            saw_pgroup_anon = 1;
+            if (cur0 > pgroup_anon_peak_bytes) pgroup_anon_peak_bytes = cur0;
+        }
+        last_mem_poll_ns = mono_ns();
     }
 #endif
     while (!cw.exited) {
@@ -2213,9 +2616,27 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
         if (err_open) { pfds[nfds].fd = err_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (in_open)  { in_idx = nfds; pfds[nfds].fd = in_p[1]; pfds[nfds].events = POLLOUT; pfds[nfds].revents = 0; nfds++; }
         if (nfds > 0) {
-            uint64_t cap_ms = (pidfd >= 0) ? 100 : 10;
-            int poll_ms = (int)compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
+            int poll_ms = -1;
+            if (poll_pgroup_mem) {
+#if defined(__linux__)
+                uint64_t now_pre = mono_ns();
+                uint64_t cap_ms = mem_poll_wait_cap_ms(now_pre, start_ns, last_mem_poll_ns);
+#else
+                uint64_t cap_ms = (pidfd >= 0) ? 100 : 10;
+#endif
+                poll_ms = (int)compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
                                                     term_sent_ns, kill_grace_ms, cap_ms);
+            } else if (pidfd >= 0) {
+                if (has_timeout && to_state != TO_KILL_SENT) {
+                    poll_ms = (int)compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
+                                                        term_sent_ns, kill_grace_ms, 60000ull);
+                } else {
+                    poll_ms = -1;
+                }
+            } else {
+                poll_ms = (int)compute_loop_wait_ms(has_timeout, to_state, start_ns, timeout_ms,
+                                                    term_sent_ns, kill_grace_ms, 10ull);
+            }
             int pr = poll(pfds, (nfds_t)nfds, poll_ms);
             if (pr > 0) {
                 /* Process timing control events first so stdout/stdin bursts do not delay READY/DONE timestamps. */
@@ -2244,9 +2665,27 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
             nanosleep(&sl, NULL);
         }
         if (!cw.exited && pidfd < 0) (void)check_exited(pid, &cw);
+#if defined(__linux__)
+        if (poll_pgroup_mem && !cw.exited && pid > 0) {
+            uint64_t now_m = mono_ns();
+            uint64_t iv_ns = mem_poll_interval_ms((now_m >= start_ns) ? (now_m - start_ns) : 0ull) * 1000000ull;
+            if (now_m >= last_mem_poll_ns && (now_m - last_mem_poll_ns) >= iv_ns) {
+                int np = 0;
+                uint64_t cur_mem = query_linux_pgroup_anon_bytes(pid, &np);
+                if (np > 0 && cur_mem > 0) {
+                    saw_pgroup_anon = 1;
+                    if (cur_mem > pgroup_anon_peak_bytes) pgroup_anon_peak_bytes = cur_mem;
+                }
+                last_mem_poll_ns = mono_ns();
+            }
+        }
+#endif
     }
     if (pidfd >= 0) close(pidfd);
 #endif
+    (void)last_mem_poll_ns;
+    (void)pgroup_anon_peak_bytes;
+    (void)saw_pgroup_anon;
     if (in_p[1] >= 0) { close(in_p[1]); in_p[1] = -1; in_open = 0; }
 
     /* Drain bounded control events immediately at exit, then sweep/reap the process group BEFORE
@@ -2269,17 +2708,31 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
 
 #if defined(__APPLE__)
     if (spawn_err == 0 && !cw.reaped && pid > 0) {
-        darwin_rusage_t dru;
-        if (query_darwin_rusage(pid, &dru)) {
-            nats[1] = dru.user_ns;
-            nats[2] = dru.sys_ns;
-            nats[3] = dru.peak_mem_bytes;
-            nats[7] = dru.instructions;
-            nats[8] = dru.cycles;
-            if (dru.has_pcore) {
-                ints[7] = 1;
-                nats[9] = dru.p_instructions;
-                nats[10] = dru.p_cycles;
+        if (poll_pgroup_mem) {
+            int np_final = 0;
+            uint64_t cur_final = query_darwin_pgroup_phys_footprint(pid, &np_final);
+            if (np_final > 0 && cur_final > 0) {
+                saw_pgroup_anon = 1;
+                if (cur_final > pgroup_anon_peak_bytes) pgroup_anon_peak_bytes = cur_final;
+            }
+        }
+        if (collect_hw_counters || poll_pgroup_mem) {
+            darwin_rusage_t dru;
+            if (query_darwin_rusage(pid, &dru)) {
+                if (poll_pgroup_mem && dru.peak_mem_bytes > 0) {
+                    saw_pgroup_anon = 1;
+                    if (dru.peak_mem_bytes > pgroup_anon_peak_bytes)
+                        pgroup_anon_peak_bytes = dru.peak_mem_bytes;
+                }
+                if (collect_hw_counters) {
+                    nats[7] = dru.instructions;
+                    nats[8] = dru.cycles;
+                    if (dru.has_pcore) {
+                        ints[7] = 1;
+                        nats[9] = dru.p_instructions;
+                        nats[10] = dru.p_cycles;
+                    }
+                }
             }
         }
     }
@@ -2334,6 +2787,13 @@ LEAN_EXPORT lean_obj_res lean_process_exec(
             nats[14] = (ru.ru_nivcsw > 0) ? (uint64_t)ru.ru_nivcsw : 0ull;
         }
 #endif
+        if (saw_pgroup_anon) {
+            if (pgroup_anon_peak_bytes > nats[3]) nats[3] = pgroup_anon_peak_bytes;
+            if (ints[9] == 0) {
+                ints[9] = 1;
+                nats[15] = pgroup_anon_peak_bytes;
+            }
+        }
 #if PROC_HAVE_LINUX_PERF
         if (cyc_fd >= 0) (void)ioctl(cyc_fd, PERF_EVENT_IOC_DISABLE, 0UL);
         if (inst_fd >= 0) (void)ioctl(inst_fd, PERF_EVENT_IOC_DISABLE, 0UL);
@@ -2419,6 +2879,22 @@ LEAN_EXPORT lean_obj_res lean_process_pid_rusage(uint32_t pid) {
         lean_array_set_core(arr, (size_t)i, lean_uint64_to_nat(out[i]));
     }
     return lean_io_result_mk_ok(arr);
+}
+
+/* Query live process-group anonymous/physical memory in bytes for `pgid` (macOS: summed
+   `ri_phys_footprint` over `PROC_PGRP_ONLY`; Linux: summed `Pss_Anon` / `RssAnon`). */
+LEAN_EXPORT lean_obj_res lean_process_pgroup_anon_mem(uint32_t pgid) {
+    uint64_t bytes = 0;
+    if (pgid > 0 && pgid <= (uint32_t)INT32_MAX) {
+#if defined(__APPLE__)
+        int np = 0;
+        bytes = query_darwin_pgroup_phys_footprint((pid_t)pgid, &np);
+#elif defined(__linux__)
+        int np = 0;
+        bytes = query_linux_pgroup_anon_bytes((pid_t)pgid, &np);
+#endif
+    }
+    return lean_io_result_mk_ok(lean_uint64_to_nat(bytes));
 }
 
 /* ============================================================================
