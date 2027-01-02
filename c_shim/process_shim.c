@@ -737,19 +737,27 @@ static uint64_t query_darwin_pgroup_phys_footprint(pid_t pgid, int *out_nprocs) 
 
 #if defined(__linux__)
 
+/* Parse a positive base-10 PID/TID token without calling `strtol` (which glibc 2.38+
+   redirects to `__isoc23_strtol` under `_GNU_SOURCE`, breaking linkage against Lean's
+   bundled older glibc sysroot when compiled with a newer host `cc`). */
 static int parse_pid_token(const char *s, int require_end, const char **out_next, pid_t *out_pid) {
     if (!s || *s < '0' || *s > '9') return 0;
-    errno = 0;
-    char *endp = NULL;
-    long v = strtol(s, &endp, 10);
-    if (errno == ERANGE || endp == s || v <= 0 || v > INT32_MAX) return 0;
+    uint64_t v = 0;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > ((uint64_t)INT32_MAX - d) / 10ull) return 0;
+        v = v * 10ull + d;
+        p++;
+    }
+    if (v == 0) return 0;
     if (require_end) {
-        if (*endp != '\0') return 0;
+        if (*p != '\0') return 0;
     } else {
-        if (*endp != '\0' && *endp != ' ' && *endp != '\t' && *endp != '\n' && *endp != '\r')
+        if (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
             return 0;
     }
-    if (out_next) *out_next = endp;
+    if (out_next) *out_next = p;
     *out_pid = (pid_t)v;
     return 1;
 }
